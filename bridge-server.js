@@ -219,7 +219,7 @@ function resolveTaskFromDbSync(file) {
     const jwt = bridgeTaskJwt();
     if (!jwt) return null;
     const cmd = "curl -s -m 8 -H 'Authorization: Bearer " + jwt + "' '" + BRIDGE_TASK_API + "'";
-    const out = require('child_process').execSync(cmd, { encoding: 'utf8', timeout: 10000 });
+    const out = require('child_process').execSync(cmd, { encoding: 'utf8', timeout: 10000, maxBuffer: 64 * 1024 * 1024 }) /* SPAWN_FALLBACK_MAXBUF_V1 */;
     const j = JSON.parse(out);
     const row = (j && Array.isArray(j.tasks)) ? j.tasks.find(function (x) { return x && x.file === file; }) : null;
     if (!row) return null;
@@ -322,7 +322,7 @@ function _crLiveSync(sid) {
   try {
     const S = clientSessions.get(sid);
     if (S && S.sockets && S.sockets.size && typeof S.send === 'function') {
-      S.send({ type: 'history_sync', roomId: S.key, sessionId: S.sessionId || sid, processing: !!S.processing, resync: true, messages: transcriptToMessages(sid), hiddenMids: roomHiddenMids(sid) });
+      S.send({ type: 'history_sync', roomId: S.key, sessionId: S.sessionId || sid, processing: !!S.processing, resync: true, messages: transcriptToMessages(_roomTranscriptId(sid) || sid), hiddenMids: roomHiddenMids(sid) });
     }
   } catch (e) { console.error('[Bridge] [CROSS_ROOM_MSG_V1] liveSync', e && e.message); }
 }
@@ -361,14 +361,16 @@ app.post('/room/message', (req, res) => {
   if (!UUID.test(fromSid) || !UUID.test(toSid)) return res.status(400).json({ ok: false, error: 'fromKey/toKey must be session UUIDs' });
   if (fromSid === toSid) return res.status(400).json({ ok: false, error: 'cannot message a room from itself' });
   if (!message) return res.status(400).json({ ok: false, error: 'empty message' });
-  if (!sessionFileExists(toSid)) return res.status(404).json({ ok: false, error: 'receiving room has no transcript' });
+  const toTr = _roomTranscriptId(toSid);   // [ROOM_KEY_RESOLVE_V1]
+  if (!toTr) return res.status(404).json({ ok: false, error: 'receiving room has no transcript' });
+  const fromTr = _roomTranscriptId(fromSid);
   let fromUuid = null, toUuid = null, woke = false, limitReason = null;
   try {
-    if (sessionFileExists(fromSid)) {
-      fromUuid = _crAppendAssistant(fromSid, '\uD83D\uDCE4 **Sent to room ' + _crRoomLink(toLabel, toSid) + '**\n\n' + message);
+    if (fromTr) {
+      fromUuid = _crAppendAssistant(fromTr, '\uD83D\uDCE4 **Sent to room ' + _crRoomLink(toLabel, toSid) + '**\n\n' + message);
       _crLiveSync(fromSid);
     }
-    toUuid = _crAppendAssistant(toSid, '\uD83D\uDCE5 **Message from room ' + _crRoomLink(fromLabel, fromSid) + '**\n\n' + message);
+    toUuid = _crAppendAssistant(toTr, '\uD83D\uDCE5 **Message from room ' + _crRoomLink(fromLabel, fromSid) + '**\n\n' + message);
     _crLiveSync(toSid);
   } catch (e) { return res.status(500).json({ ok: false, error: 'append failed: ' + (e && e.message) }); }
   if (wake) {
@@ -382,7 +384,7 @@ app.post('/room/message', (req, res) => {
         if (_lim && _lim.limited) {
           const _when = _crFmtReset(_lim.resetAt);
           const _note = '\u26A0\uFE0F **Could not wake room ' + _crRoomLink(toLabel, toSid) + '** \u2014 its Claude account is usage-limited' + (_lim.which ? ' (' + _lim.which + ')' : '') + (_when ? ', resets ' + _when : '') + '. The \uD83D\uDCE5 message was delivered; open that room to run it once the window resets.';
-          if (sessionFileExists(fromSid)) { try { _crAppendAssistant(fromSid, _note); _crLiveSync(fromSid); } catch (e) {} }
+          if (fromTr) { try { _crAppendAssistant(fromTr, _note); _crLiveSync(fromSid); } catch (e) {} }
           woke = false; limitReason = (_lim.which || 'limited');
         } else {
           const prompt = 'You have just received a cross-room message from "' + fromLabel + '" (shown as the \uD83D\uDCE5 bubble just above in this chat):\n\n' + message + '\n\nPlease act on it now.';
@@ -407,7 +409,7 @@ app.post('/room/resume', (req, res) => {
   const force = b.force === true;
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   if (!UUID.test(key)) return res.status(400).json({ ok: false, error: 'key must be a session UUID' });
-  if (!sessionFileExists(key)) return res.status(404).json({ ok: false, error: 'room has no transcript' });
+  if (!_roomTranscriptId(key)) return res.status(404).json({ ok: false, error: 'room has no transcript' });   // [ROOM_KEY_RESOLVE_V1]
   try {
     let S = clientSessions.get(key);
     // Already busy? Never double-fire a live turn (unless explicitly forced).
@@ -453,7 +455,7 @@ app.post('/room/inject', (req, res) => {
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   if (!UUID.test(sid)) return res.status(400).json({ ok: false, error: 'sid must be a session UUID' });
   if (!text) return res.status(400).json({ ok: false, error: 'empty text' });
-  if (!sessionFileExists(sid)) return res.status(404).json({ ok: false, error: 'room has no transcript' });
+  if (!_roomTranscriptId(sid)) return res.status(404).json({ ok: false, error: 'room has no transcript' });   // [ROOM_KEY_RESOLVE_V1]
   try {
     let S = clientSessions.get(sid);
     if (!S) { S = makeSession(sid); if (sessionFileExists(sid)) S.sessionId = sid; restoreRoom(S); clientSessions.set(sid, S); }
@@ -472,7 +474,7 @@ function _roomInjectCore(sid, text, run) {
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   if (!UUID.test(sid)) return { code: 400, body: { ok: false, error: 'sid must be a session UUID' } };
   if (!text) return { code: 400, body: { ok: false, error: 'empty text' } };
-  if (!sessionFileExists(sid)) return { code: 404, body: { ok: false, error: 'room has no transcript' } };
+  if (!_roomTranscriptId(sid)) return { code: 404, body: { ok: false, error: 'room has no transcript' } };   // [ROOM_KEY_RESOLVE_V1]
   try {
     let S = clientSessions.get(sid);
     if (!S) { S = makeSession(sid); if (sessionFileExists(sid)) S.sessionId = sid; restoreRoom(S); clientSessions.set(sid, S); }
@@ -1383,7 +1385,14 @@ app.post('/tasks', (req, res) => {
   const priority = /^[0123]$/.test(clean(b.priority)) ? clean(b.priority) : '';
   const duration = /^\d+$/.test(clean(b.duration)) ? clean(b.duration) : '';
   const project = clean(b.project);
-  const content = `---\nid: ${id}\ntitle: ${title}\nstatus: new\nobjective_clarity: unknown\nupdated: ${today}\nscheduled: ${scheduled}\npriority: ${priority}\narea: ${area}\ntype:\nperson:\nduration: ${duration}\nproject: ${project}\norder:\ncompleted_at:\n---\n\n## Task (as entered)\n\n${description || '(no description provided)'}\n\n## Notes — Objective\n\n<!-- The loop fills this in. -->\n\n## Plan\n\n<!-- Step 2. -->\n\n## Loop Log\n`;
+  // [REQ_TASK_FIELDS_V1] fallback #910: the no-JWT .md path must require the
+  // same four fields the task API enforces, so no task lacks them.
+  const next_step = clean(b.next_step || b.next);
+  const done_when = clean(b.done_when);
+  const _rtfMiss = [['priority', priority], ['area', area], ['next_step', next_step], ['done_when', done_when]]
+    .filter(([, v]) => !v).map(([k]) => k);
+  if (_rtfMiss.length) return res.status(422).json({ error: 'Missing required task fields: ' + _rtfMiss.join(', '), missing: _rtfMiss });
+  const content = `---\nid: ${id}\ntitle: ${title}\nstatus: new\nobjective_clarity: unknown\nupdated: ${today}\nscheduled: ${scheduled}\npriority: ${priority}\narea: ${area}\nnext_step: ${next_step}\ndone_when: ${done_when}\ntype:\nperson:\nduration: ${duration}\nproject: ${project}\norder:\ncompleted_at:\n---\n\n## Task (as entered)\n\n${description || '(no description provided)'}\n\n## Notes — Objective\n\n<!-- The loop fills this in. -->\n\n## Plan\n\n<!-- Step 2. -->\n\n## Loop Log\n`;
   try { fs.writeFileSync(path.join(TASKS_DIR, file), content); } catch (e) { return res.status(500).json({ error: e.message }); }
   res.json({ ok: true, file, id, title, scheduled });
 });
@@ -1599,6 +1608,12 @@ function listTranscriptSessions() {
       c = { mtime: mt, preview: firstUserText(full), lastMessage: lastUserText(full) };
       _sessMetaCache.set(id, c);
     }
+    // Defense-in-depth: unattended headless `claude -p` agents (e.g. the Adlux
+    // lead-enrichment pipeline) must never surface as rooms. If a future job runs
+    // such an agent with cwd = CLAUDE_CWD, its transcript lands in this folder;
+    // skip any whose first user turn is a known headless-agent sentinel. The
+    // agents are now configured to run from a dedicated cwd, so this is a backstop.
+    if (c.preview && /^You are a headless research step/.test(c.preview)) continue;
     out[id] = { updatedAt: mt, preview: c.preview, lastMessage: c.lastMessage };
   }
   for (const id of _sessMetaCache.keys()) if (!seen.has(id)) _sessMetaCache.delete(id);
@@ -2438,10 +2453,10 @@ function handleTaskTitle(req, res, deps) {
     ? ('You are writing a task card from a chat room. Anchor everything on the MOST RECENT REQUEST; '
       + 'the earlier context is background only.\n'
       + 'Reply with EXACTLY these two fields and nothing else:\n'
-      + 'TITLE: <5 to 7 word Title Case label, no punctuation>\n'
+      + 'TITLE: <2 or 3 word Title Case label, no punctuation>\n'
       + 'SUMMARY: <1 to 3 sentences on ONE line saying what needs doing>\n\n'
       + promptSource)
-    : ('Summarise the objective of this request as a 5 to 7 word Title Case label. '
+    : ('Summarise the objective of this request as a 2 or 3 word Title Case label. '
       + 'Output ONLY the label — no punctuation, quotes, or explanation. '
       + 'If the request is cut off, infer the objective from what is present.\n\nRequest: '
       + promptSource);
@@ -2644,7 +2659,7 @@ function autoNameRoom(S) {
     S._nameTurns = (S._nameTurns || 0) + 1;
     S._naming = true;
     console.log('[autoname] naming room', id.slice(0, 8), 'turn', S._nameTurns);
-    const prompt = 'Give a 3 or 4 word Title Case label for this task. '
+    const prompt = 'Give a 2 or 3 word Title Case label for this task. '
       + 'Output ONLY the label — no punctuation, quotes, or explanation. '
       + 'If the request is cut off, infer the topic from what is present.\n\nTask: ' + first;
     const env = helperClaudeEnv('autoname');
@@ -3682,18 +3697,22 @@ function cachedMessages(id) {
 app.get('/search', (req, res) => {
   const q = String(req.query.q || '').trim().toLowerCase();
   if (q.length < 2) return res.json({ results: [] });
+  // [ROOMSEARCH_NAME_V1] tokenised AND, so "email processing" matches a room titled "Email Processing".
+  const terms = q.split(/\s+/).filter(Boolean);
   const results = [];
   try {
     const ids = new Set();
     try { fs.readdirSync(transcriptsDir()).filter(f => f.endsWith('.jsonl')).forEach(f => ids.add(f.slice(0, -6))); } catch {}
     for (const id of Object.keys(chatData)) ids.add(id);
+    for (const id of Object.keys(sessionNames)) ids.add(id);   // [ROOMSEARCH_NAME_V1] name-only rooms (no transcript) stay findable
     for (const id of ids) {
+      const name = sessionNames[id] || '';
+      const nameHit = terms.length > 0 && terms.every(t => name.toLowerCase().includes(t));   // [ROOMSEARCH_NAME_V1] match the title, not only the body
       let messages = [];
       try { messages = cachedMessages(id); } catch {}
       if ((!messages || !messages.length) && chatData[id] && Array.isArray(chatData[id].messages)) messages = chatData[id].messages;
-      if (!messages || !messages.length) continue;
       let hits = 0, snippet = '', preview = '';
-      for (const m of messages) {
+      for (const m of (messages || [])) {
         const text = String((m && (m.text != null ? m.text : extractText(m.content))) || '');
         if (!preview && (m.type === 'user' || m.role === 'user')) preview = text.replace(/\s+/g, ' ').trim().slice(0, 70);
         const idx = text.toLowerCase().indexOf(q);
@@ -3704,13 +3723,15 @@ app.get('/search', (req, res) => {
           snippet = (start > 0 ? '…' : '') + text.slice(start, end).replace(/\s+/g, ' ').trim() + (end < text.length ? '…' : '');
         }
       }
-      if (!hits) continue;
+      if (!hits && !nameHit) continue;   // [ROOMSEARCH_NAME_V1] keep rooms matched only by title
+      if (nameHit && !snippet) snippet = name;   // pure title match: show the title as the snippet
       let mt = 0;
       try { mt = fs.statSync(path.join(transcriptsDir(), id + '.jsonl')).mtimeMs; } catch {}
       if (!mt && chatData[id]) mt = chatData[id].updated_at || 0;
-      results.push({ id, name: sessionNames[id] || '', preview, hits, snippet, updatedAt: mt });
+      results.push({ id, name, preview, hits, snippet, nameHit, updatedAt: mt });
     }
-    results.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    // [ROOMSEARCH_NAME_V1] title matches first, then most-recent.
+    results.sort((a, b) => (Number(!!b.nameHit) - Number(!!a.nameHit)) || ((b.updatedAt || 0) - (a.updatedAt || 0)));
     res.json({ results: results.slice(0, 40) });
   } catch (e) { res.json({ results: [], error: e.message }); }
 });
@@ -4556,7 +4577,7 @@ const WARM_ROOM_TTL_MS = parseInt(process.env.WARM_ROOM_TTL_MS, 10) || 15 * 60 *
 const MAX_WARM_ROOMS   = parseInt(process.env.MAX_WARM_ROOMS,   10) || 2;
 function enforceWarmCap(justArmed) {
   const warm = [...clientSessions.values()]
-    .filter(s => s.sockets.size === 0 && s.currentProc && (s.sessionId || s.threadId) && !(s.conf && s.conf.status === 'running'));   // [CONFERENCE_V1]
+    .filter(s => s.sockets.size === 0 && s.currentProc && (s.sessionId || s.threadId) && !(s.conf && s.conf.status === 'running') && !s.processing && !((s.pendingTurns || 0) > 0));   // [WARMCAP_INFLIGHT_V1] never evict a room mid-turn   // [CONFERENCE_V1]
   if (warm.length <= MAX_WARM_ROOMS) return;
   warm.sort((a, b) => (a.lastActiveAt || 0) - (b.lastActiveAt || 0));   // oldest first
   for (const s of warm.slice(0, warm.length - MAX_WARM_ROOMS)) {
@@ -4878,6 +4899,17 @@ function parseCodexEvent(ev) {
 // Resuming a session whose file doesn't exist makes `claude --resume` exit
 // immediately with "No conversation found", which the async self-heal handles
 // unreliably. So we check existence up front and just start fresh if it's gone.
+// [ROOM_KEY_RESOLVE_V1] A room's key and its Claude session id diverge once the room has been
+// switched/recovered onto a new session (bridge-rooms.json maps key -> sessionId). Loopback room
+// endpoints (/room/inject, /room/message, /room/resume, answer-resume) used to require a transcript
+// named after the KEY and 404'd such rooms. Return the transcript id for a room key (or a raw session id).
+function _roomTranscriptId(key) {
+  if (!key) return null;
+  if (sessionFileExists(key)) return key;
+  try { const rec = _loadRoomMap()[key]; if (rec && rec.sessionId && sessionFileExists(rec.sessionId)) return rec.sessionId; } catch (e) {}
+  try { const S = clientSessions.get(key); if (S && S.sessionId && sessionFileExists(S.sessionId)) return S.sessionId; } catch (e) {}
+  return null;
+}
 function sessionFileExists(id) {
   if (!id) return false;
   const projectDir = CLAUDE_CWD.replace(/\//g, '-');
@@ -7709,13 +7741,12 @@ wss.on('connection', (ws) => {
       // follows it. An older tab that still means "pin this room" is normalized into the
       // same global switch (never a pin), so no client can reintroduce per-room engines.
       // 'global' from an older tab is a no-op re-assert: there is nothing left to unpin.
-      if (msg.mode === 'claude' || msg.mode === 'codex') {
-        try { setGlobalEngine(msg.mode); }
-        catch (e) { ws.send(JSON.stringify(S.engineState('Engine unchanged: ' + e.message))); return; }
-      } else {
-        S.engineOverride = null;
-        persistRoom(S);
-      }
+      // [ENGINE_PER_ROOM_V1] Engine type is PER ROOM. 'claude'/'codex' pin ONLY this room;
+      // 'global' clears the pin so the room falls back to the default marker. Never writes the
+      // shared marker and never touches any other room, so choosing an engine in one room can
+      // no longer change another room's engine. (Reverses ENGINE_GLOBAL_ONLY_V1.)
+      S.engineOverride = (msg.mode === 'claude' || msg.mode === 'codex') ? msg.mode : null;
+      persistRoom(S);
       S.send(S.engineState());
     } else if (msg.type === 'chat') {
       // Guard against socket drift: reconnect races can leave this socket bound to
@@ -7797,7 +7828,10 @@ wss.on('connection', (ws) => {
       // pin a room. An older tab asking for the engine the marker isn't on falls through to the
       // capture-once guard below and gets an "engine changed — resend" frame, which is honest,
       // instead of silently resurrecting a per-room pin.
-      S.engineOverride = null;
+      // [ENGINE_PER_ROOM_V1] Keep this room's engine pin across turns. An explicit engineMode of
+      // 'claude'/'codex' (re)pins THIS room; 'global'/absent leaves the existing pin untouched so
+      // the room never silently resets to the default. The capture-once guard below still verifies.
+      if (msg.engineMode === 'claude' || msg.engineMode === 'codex') S.engineOverride = msg.engineMode;
       persistRoom(S);   // [CODEX_DURABLE_V2]
       // [ENGINE_AUTHORITATIVE_V1] Capture-once dispatch guard. Resolve the engine ONCE,
       // synchronously (before any await/callback), and never run under an engine the user

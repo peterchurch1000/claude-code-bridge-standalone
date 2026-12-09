@@ -746,12 +746,25 @@ html, body { height: 100%; overflow: hidden; background: var(--bg-dark); color: 
 #chat-input {
   flex: 1; background: var(--bg-msg); border: 1px solid var(--border);
   border-radius: 6px; color: var(--text); padding: 8px 10px;
-  font-size: 13px; resize: vertical; line-height: 1.4; font-family: inherit;
+  font-size: 13px; resize: none; line-height: 1.4; font-family: inherit;
   min-height: 38px; max-height: 60vh; /* INPUT_RESIZE_V1 */
   transition: border-color 0.2s;
 }
 #chat-input:focus { outline: none; border-color: var(--accent); }
 #chat-input::placeholder { color: var(--text-dim); }
+
+/* INPUT_RESIZE_TOP_V1 — composer top-right resize grip (grows the box upward) */
+#chat-input-wrap { flex: 1; position: relative; display: flex; min-width: 0; }
+#chat-input-wrap #chat-input { flex: 1; width: 100%; }
+#chat-input-grip {
+  position: absolute; top: 2px; right: 2px; width: 14px; height: 14px;
+  cursor: ns-resize; z-index: 2; border-top-right-radius: 6px; touch-action: none;
+  background-image:
+    linear-gradient(45deg, transparent 0 55%, var(--text-dim) 55% 60%, transparent 60% 73%, var(--text-dim) 73% 78%, transparent 78%);
+  opacity: 0.7; transition: opacity 0.15s;
+}
+#chat-input-grip:hover { opacity: 1; }
+
 
 #btn-send {
   background: var(--accent); border: none; border-radius: 50%;
@@ -1350,3 +1363,13 @@ mark.search-mark-active { background: #f59e0b; box-shadow: 0 0 0 2px rgba(245,15
 /* Delegated (person assigned) — subtle tint [PERSON_DELEGATED_V1] */
 .task-row.delegated { background: color-mix(in srgb, var(--purple) 14%, var(--bg-msg)); }
 .task-row.delegated:hover { background: color-mix(in srgb, var(--purple) 22%, var(--bg-hover)); }
+
+/* [ROOM_CURRENT_HL_ROW_V3] Task row whose room is open in THIS tab. Accent-tinted,
+   layers over queued/delegated via an inset ring + accent left-border, both themes. */
+.task-row.room-current {
+  background: color-mix(in srgb, var(--accent) 22%, var(--bg-msg));
+  border-left-color: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 50%, transparent);
+}
+.task-row.room-current:hover { background: color-mix(in srgb, var(--accent) 30%, var(--bg-hover)); }
+[data-theme="light"] .task-row.room-current { background: color-mix(in srgb, var(--accent) 16%, #ffffff); border-left-color: var(--accent); }

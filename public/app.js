@@ -1433,15 +1433,14 @@
   function _confInheritGenerate(t) {   // TASKROOM_PARENT_PREFIX_V2: generate subtitle, then show the naming step
     var _t = { id: String(t.id || ''), file: String(t.file || ''), title: String(t.title || '') };
     var openingText = (typeof pendingConfStart !== 'undefined' && pendingConfStart && pendingConfStart.text) ? String(pendingConfStart.text) : '';
-    var p = _confPanel();
-    if (p) {
-      p.innerHTML = '<div style="display:flex;align-items:center;gap:10px;padding:18px 4px 22px">' +
-        '<div style="font-size:20px">✨</div>' +
-        '<div><div style="font-size:14px;font-weight:600">Generating subtitle…</div>' +
-        '<div style="font-size:12px;opacity:.65;margin-top:2px">Summarising this investigation in a few words.</div></div></div>';
-    }
+    // [ROOMSTART_BG_SUBTITLE_V1] no "Generating subtitle…" interstitial — hide the modal and
+    // generate the Haiku subtitle silently in the background, then pop the naming step back up.
+    var _m = document.getElementById('conf-task-modal');
+    if (_m) _m.style.display = 'none';
     _ttFetch({ text: openingText }).then(function (d) {
       var sub = (d && (d.title || d.fallback)) || _ttFallback(openingText) || _t.title;
+      var _m2 = document.getElementById('conf-task-modal');
+      if (_m2) _m2.style.display = 'flex';
       _confInheritNameView(_t, sub);
     });
   }
@@ -1522,13 +1521,13 @@
     const draw = function () {
       const listEl = p.querySelector('#conf-t-list'); if (!listEl) return;
       const q = (searchEl.value || '').toLowerCase().trim();
-      const rows = all.filter(function (t) { return !q || (String(t.title || '').toLowerCase().indexOf(q) >= 0 || String(t.id || '').indexOf(q) >= 0); });
+      const rows = all.filter(function (t) { return !q || (taskLabel(t).toLowerCase().indexOf(q) >= 0 || String(t.id || '').indexOf(q) >= 0); });
       if (!rows.length) { listEl.innerHTML = '<div style="opacity:.6;padding:8px">No matches.</div>'; return; }
       listEl.innerHTML = '';
       rows.slice(0, 200).forEach(function (t) {
         const row = document.createElement('button');
         row.style.cssText = 'text-align:left;cursor:pointer;padding:8px 10px;border-radius:8px;border:1px solid #374151;background:#1f2937;color:#e5e7eb';
-        row.textContent = 'task-' + (t.id || '?') + ' \u00b7 ' + (t.title || '(untitled)');
+        row.textContent = 'task-' + (t.id || '?') + ' \u00b7 ' + (taskLabel(t) || '(untitled)');
         row.onclick = function () {   // [TASKROOM_TITLE_V1] existing task -> always ask
           const _t = { id: String(t.id || ''), file: String(t.file || ''), title: String(t.title || '') };
           closeConfTaskModalUI();
@@ -1564,6 +1563,57 @@
   }
   // A labelled single-choice field: <select> of known values + an inline text input
   // revealed only when "New…" is chosen. getValue() returns '' when left unset.
+  // ── [PROJECTS_V2] Project prefix + project rooms ──────────────────────────
+  // A task in a project shows as "<project name> / <title>". The prefix comes from the
+  // project link (t.project_id), never stored in the title, so renaming a project
+  // updates every task at once.
+  function taskLabel(t) {
+    if (!t) return '';
+    const title = String(t.title || '');
+    return (t.project_id && t.project) ? (t.project + ' / ' + title) : title;
+  }
+  window.bridgeTaskLabel = taskLabel;
+  let _projRooms = {};   // room_key -> { id, name }
+  let _projList = [];
+  function _projRoomName() {
+    const p = _projRooms[String(currentRoomId || '')] || _projRooms[String(currentSessionId || '')];
+    return p ? p.name : '';
+  }
+  function _refreshProjRooms() {
+    return fetch(API_BASE + '/tasks/projects', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (!d || !Array.isArray(d.projects)) return [];
+        const m = {};
+        d.projects.forEach(function (p) { if (p.room_key) m[p.room_key] = { id: p.id, name: p.name }; });
+        _projRooms = m; _projList = d.projects;
+        return d.projects;
+      }).catch(function () { return []; });
+  }
+  window.bridgeRefreshProjects = _refreshProjRooms;
+  function _projRoomForTask(t) {
+    if (!t || !t.project_id) return '';
+    const p = _projList.find(function (x) { return x.id === t.project_id; });
+    return (p && p.room_key) ? p.room_key : '';
+  }
+  // Open a project's room; with none yet, start a fresh room named after the project with
+  // the project brief in the composer. Nothing is sent until Peter presses Send (so no room
+  // wakes by itself). On promotion the room is linked to the project.
+  let _pendingProjectRoom = null;
+  window.bridgeOpenProjectRoom = function (p, brief) {
+    if (!p || !p.id) return;
+    if (p.room_key) { switchToSession(p.room_key); return; }
+    newRoom();
+    _inheritedParentTask = [];
+    const rid = String(currentRoomId || '');
+    _pendingProjectRoom = { draftRoomId: rid, projectId: p.id, name: p.name };
+    try { localStorage.setItem('bridge_pending_name::' + rid, p.name); } catch (e) {}
+    pendingRoomName = p.name; updateTitlebar();
+    if (brief) { inputEl.value = brief; try { autoGrowInput(); } catch (e) {} }
+    try { inputEl.focus(); } catch (e) {}
+    showToast('Project room for ' + p.name + ' — press Send to start it', 'info');
+  };
+
   function _confPickerField(labelText, idPrefix, blankLabel) {
     const NEW = '\u0000__new__';   // sentinel; cannot collide with a real area/project
     const wrap = document.createElement('div');
@@ -1680,6 +1730,8 @@
   // later server refresh never overrides what is already shown.
   function _applyCachedTaskDefaults(areaField, projField) {
     const d = _cachedTaskDefaults();
+    const _pn = _projRoomName();   // [PROJECTS_V2] a project room files new tasks under its project
+    if (_pn) projField.suggest(_pn);
     areaField.setDefault(d.area);
     projField.setDefault(d.project);
   }
@@ -1748,7 +1800,7 @@
     pend.then(function (d) {
       if (guardEl && !guardEl.isConnected) return;   // modal closed before Opus answered
       if (d && d.area) areaField.suggest(d.area);
-      if (d && d.project) projField.suggest(d.project);
+      if (d && d.project && !_projRoomName()) projField.suggest(d.project);   // [PROJECTS_V2]
     }).catch(function () {});
   }
   // ── [TASKROOM_TITLE_V1] Room title derived from the task just associated ────
@@ -1875,11 +1927,11 @@
       if (title.length < 3) { if (errEl) errEl.textContent = 'The title must be at least 3 characters.'; return; }
       createBtn.disabled = true; createBtn.textContent = 'Creating\u2026';
       const _area = areaField.getValue(), _project = projField.getValue();   // [TASK_DEFAULTS_PREFILL_V1]
-      fetch(API_BASE + '/tasks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: title, description: (descEl.value || '').trim(), area: _area, project: _project, rememberDefaults: true }) })
-        .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      ccbCreateTaskChecked({ title: title, description: (descEl.value || '').trim(), area: _area, project: _project, rememberDefaults: true })   // [TASK_DUPCHECK_V1]
         .then(function (res) {
+          if (res.cancelled) { createBtn.disabled = false; createBtn.textContent = 'Create and start'; return; }
           if (!res.ok || !res.j || !res.j.file) throw new Error((res.j && res.j.error) || 'error');
-          _noteTaskDefaults(_area, _project);
+          if (!res.existing) _noteTaskDefaults(_area, _project);
           const _t = { id: String(res.j.id || ''), file: String(res.j.file || ''), title: String(res.j.title || title) };
           // [TASKROOM_TITLE_V1] Stage the room title BEFORE the start: submitConfStart is
           // what starts the conference AND performs the server-side link. The confirm
@@ -1887,7 +1939,7 @@
           // closeConfTaskModalUI keeps pendingConfStart intact. A declined or failed
           // rename must never stop the start.
           closeConfTaskModalUI();
-          return _trApply({ taskId: _t.id, taskTitle: _t.title, roomKey: currentRoomId, sessionId: currentSessionId || null, existingTask: false })
+          return _trApply({ taskId: _t.id, taskTitle: _t.title, roomKey: currentRoomId, sessionId: currentSessionId || null, existingTask: !!res.existing })
             .catch(function () { return false; })
             .then(function () { try { submitConfStart('linked', _t); } catch (e) {} });
         })
@@ -2075,6 +2127,7 @@
   }
 
   // ── Toast ──────────────────────────────────────────────────────────────────
+  window.showToast = function (m, t) { return showToast(m, t); };   // [PROJECTS_V2] used by projects.js
   function showToast(msg, type = 'info') {
     const c = $('toast-container');
     if (!c) return;
@@ -2889,6 +2942,16 @@
           };
           applyRoomTaskLink(pendingRoomTaskLink);
         }
+        // [PROJECTS_V2] A project room started from the Projects page: link it on promotion.
+        if (_pendingProjectRoom && _pendingProjectRoom.draftRoomId === _preLinkDraftId && msg.id === currentRoomId && !String(msg.id).startsWith('draft-')) {
+          const _pr = _pendingProjectRoom; _pendingProjectRoom = null;
+          fetch(API_BASE + '/tasks/projects/' + encodeURIComponent(_pr.projectId) + '/room', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ room_key: msg.id }) })
+            .then(function (r) {
+              if (r.ok) { _projRooms[msg.id] = { id: _pr.projectId, name: _pr.name }; showToast('Room linked to project ' + _pr.name, 'success'); _refreshProjRooms(); }
+              else showToast('Could not link this room to project ' + _pr.name, 'error');
+            }).catch(function () { showToast('Could not link this room to project ' + _pr.name, 'error'); });
+        }
         break;
 
       case 'room_unresolved':
@@ -3119,9 +3182,25 @@
       // a cross-account ccusage estimate.
       const blankBar = (fill, pctEl) => { fill.style.width = '0%'; pctEl.textContent = '–'; };
 
-      // 5h bar
-      if (rl.stale && rl.five_hour_pct == null) { blankBar(fill5h, pct5h); if (time5h) time5h.textContent = ''; }
-      else {
+      // 5h bar — [NO5H_FRONT_V1] When there is no 5-hour window (Anthropic no longer
+      // emits the 5h rate-limit headers for some accounts), show the SAME
+      // "No 5-hour window" note the account switcher shows, instead of silently
+      // falling back to a ccusage block estimate that disagrees with the switcher.
+      const track5h = fill5h.parentElement;   // the .ubar-track wrapping fill-5h
+      if (rl.five_hour_pct == null && !rl.five_hour_reset_expired) {
+        fill5h.style.width = '0%';
+        if (track5h) track5h.style.display = 'none';
+        pct5h.style.display = 'none';
+        if (time5h) {
+          time5h.textContent = 'No 5-hour window';
+          time5h.style.opacity = '.6';
+          time5h.style.fontStyle = 'italic';
+          time5h.title = 'The last usage probe returned no 5-hour limit window for this account.';
+        }
+      } else {
+        if (track5h) track5h.style.display = '';
+        pct5h.style.display = '';
+        if (time5h) { time5h.style.opacity = ''; time5h.style.fontStyle = ''; time5h.title = ''; }
         const fivePct = rl.five_hour_pct != null ? rl.five_hour_pct : (b.pct || 0);
         setBar(fill5h, pct5h, fivePct);
         const fiveReset = rl.five_hour_resets_at || (b.resetsAtMs ? b.resetsAtMs / 1000 : null);
@@ -3896,8 +3975,53 @@
   // silently 413-ing at the proxy. (task #321)
   const MAX_UPLOAD_BYTES = 28 * 1024 * 1024;   // 28 MiB
 
+  // [MOBILE_PHOTO_DOWNSCALE_V1] Shrink large images in the browser BEFORE upload
+  // so low-RAM phones (e.g. a 4 GB Samsung A14) don't run out of memory holding a
+  // full-resolution camera photo. Big images are decoded and redrawn at <=2000px
+  // then re-encoded (JPEG for photos, PNG kept so transparency survives). gif/svg,
+  // already-small images, or ANY failure pass the ORIGINAL file straight through —
+  // this never blocks an upload.
+  const DOWNSCALE_MAX_SIDE = 2000;
+  const DOWNSCALE_MIN_BYTES = 1024 * 1024;   // below this, not worth re-encoding
+  async function maybeDownscaleImage(file) {
+    try {
+      const type = (file.type || '').toLowerCase();
+      if (!type.startsWith('image/')) return file;
+      if (type === 'image/gif' || type === 'image/svg+xml') return file;
+      if (file.size < DOWNSCALE_MIN_BYTES) return file;
+      if (typeof createImageBitmap !== 'function') return file;
+
+      let bmp;
+      try { bmp = await createImageBitmap(file); } catch (e) { return file; }
+      const w = bmp.width, h = bmp.height;
+      if (!w || !h) { if (bmp.close) bmp.close(); return file; }
+
+      const scale = Math.min(1, DOWNSCALE_MAX_SIDE / Math.max(w, h));
+      const tw = Math.max(1, Math.round(w * scale));
+      const th = Math.max(1, Math.round(h * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = tw; canvas.height = th;
+      canvas.getContext('2d').drawImage(bmp, 0, 0, tw, th);
+      if (bmp.close) bmp.close();
+
+      const keepPng = (type === 'image/png');
+      const outType = keepPng ? 'image/png' : 'image/jpeg';
+      const blob = await new Promise(function (r) { canvas.toBlob(r, outType, 0.85); });
+      canvas.width = canvas.height = 0;   // release the backing store promptly
+      if (!blob || blob.size >= file.size) return file;   // no size win — keep original
+
+      const base = (file.name || 'photo').replace(/\.[^.]+$/, '');
+      const ext = keepPng ? '.png' : '.jpg';
+      return new File([blob], base + ext, { type: outType });
+    } catch (e) {
+      return file;
+    }
+  }
+
   async function uploadFile(file) {
     if (!file) return;
+    file = await maybeDownscaleImage(file);
     if (file.size > MAX_UPLOAD_BYTES) {
       showToast(`"${file.name || 'file'}" is too large (max 28 MB)`, 'error');
       return;
@@ -4144,6 +4268,37 @@
     }).observe(inputEl);
   }
 
+  // INPUT_RESIZE_TOP_V1 — drag the top-right grip up to grow the composer upward;
+  // double-click it to return to auto-grow sizing.
+  const gripEl = document.getElementById('chat-input-grip');
+  if (gripEl) {
+    let dragging = false, dragStartY = 0, dragStartH = 0;
+    const vhMax = () => Math.round(window.innerHeight * 0.6);
+    gripEl.addEventListener('pointerdown', e => {
+      dragging = true; dragStartY = e.clientY; dragStartH = inputEl.offsetHeight;
+      userResizedInput = true;
+      try { gripEl.setPointerCapture(e.pointerId); } catch (_) {}
+      e.preventDefault();
+    });
+    gripEl.addEventListener('pointermove', e => {
+      if (!dragging) return;
+      let h = dragStartH - (e.clientY - dragStartY);
+      h = Math.max(38, Math.min(h, vhMax()));
+      inputEl.style.height = h + 'px';
+      e.preventDefault();
+    });
+    const endDrag = e => {
+      if (!dragging) return;
+      dragging = false;
+      try { gripEl.releasePointerCapture(e.pointerId); } catch (_) {}
+    };
+    gripEl.addEventListener('pointerup', endDrag);
+    gripEl.addEventListener('pointercancel', endDrag);
+    gripEl.addEventListener('dblclick', () => {
+      userResizedInput = false; inputEl.style.height = 'auto'; autoGrowInput();
+    });
+  }
+
   // ── Session management ────────────────────────────────────────────────────
   // ── [BUBBLE_TS_V1] Per-row creation stamp, always Buenos Aires ──────────────
   // Rendered as a data attribute consumed by a CSS ::after, so the text is NOT a DOM
@@ -4319,7 +4474,7 @@
     const a = engineAccts[eff === 'codex' ? 'codex' : 'claude'] || {};
     engSel.title = inConf
       ? ('Conference \u2014 ' + (eff === 'codex' ? 'Codex' : 'Claude') + ' leads, ' + (eff === 'codex' ? 'Claude' : 'Codex') + ' reviews')
-      : ('LLM for every room \u2014 ' + (eff === 'codex' ? 'Codex' : 'Claude') + (a.email ? ' (' + a.email + ')' : '')
+      : ('LLM for this room \u2014 ' + (eff === 'codex' ? 'Codex' : 'Claude') + (a.email ? ' (' + a.email + ')' : '')
          + (a.available ? '' : ' \u2014 ' + (a.reason || 'unavailable') + '; re-authenticate in Settings \u25B8 Accounts'));
     if (!engSel._wired) {
       engSel._wired = true;
@@ -5030,7 +5185,7 @@
     const linked = _rtTasks.filter(t => t && Array.isArray(t.rooms) && t.rooms.some(rm => String(rm.room_key) === rid));
     const q = (filter || '').toLowerCase().trim();
     const pool = _rtTasks.filter(t => t && t.status !== 'done')
-      .filter(t => !q || String(t.title || '').toLowerCase().indexOf(q) >= 0 || String(t.id || '').indexOf(q) >= 0)
+      .filter(t => !q || taskLabel(t).toLowerCase().indexOf(q) >= 0 || String(t.id || '').indexOf(q) >= 0)
       .sort(function (a, b) {   // [ROOMTASK_SORT_DESC_V1] highest task number first
         const na = parseInt(String((a && a.id) || ''), 10), nb = parseInt(String((b && b.id) || ''), 10);
         if (isNaN(na) && isNaN(nb)) return 0;
@@ -5054,7 +5209,7 @@
       linked.forEach(t => {
         const rm = t.rooms.find(r => String(r.room_key) === rid);
         const row = document.createElement('div'); row.style.cssText = 'display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;border:1px solid #374151;background:#0b1220;margin-bottom:4px';
-        const lab = document.createElement('div'); lab.style.cssText = 'flex:1 1 auto;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'; lab.textContent = '🗂 task-' + (t.id || '') + ' · ' + (t.title || '');
+        const lab = document.createElement('div'); lab.style.cssText = 'flex:1 1 auto;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'; lab.textContent = '🗂 task-' + (t.id || '') + ' · ' + taskLabel(t);
         const un = document.createElement('button'); un.style.cssText = 'flex:0 0 auto;cursor:pointer;padding:4px 10px;border-radius:6px;border:1px solid #7f1d1d;background:#3f1d1d;color:#fecaca;font-size:12px'; un.textContent = 'Unlink';
         un.onclick = () => { un.disabled = true; _rtDelete(t.file, rm.rid).then(ok => { if (ok) { showToast('Unlinked from task-' + (t.id || ''), 'success'); _rtReload(); } else { un.disabled = false; showToast('Could not unlink', 'error'); } }); };
         row.appendChild(lab); row.appendChild(un); lw.appendChild(row);
@@ -5067,7 +5222,7 @@
     if (!rows.length) { listEl.innerHTML = '<div style="opacity:.6;padding:8px">No matches.</div>'; }
     else rows.slice(0, 200).forEach(t => {
       const b = document.createElement('button'); b.style.cssText = 'text-align:left;cursor:pointer;padding:8px 10px;border-radius:8px;border:1px solid #374151;background:#1f2937;color:#e5e7eb';
-      b.textContent = 'task-' + (t.id || '?') + ' · ' + (t.title || '(untitled)');
+      b.textContent = 'task-' + (t.id || '?') + ' · ' + (taskLabel(t) || '(untitled)');
       b.onclick = () => { b.disabled = true; _rtPost(t.file, rid).then(async ok => { if (ok) { showToast('Room linked to task-' + (t.id || ''), 'success');
         // [TASKROOM_TITLE_V1] existing task -> always ask; close first (confirm z-index 200 < modal 9999)
         _rtClose();
@@ -5159,15 +5314,16 @@
       showToast('Creating task…', 'info');
       (async () => {
         try {
-          const r = await fetch(API_BASE + '/tasks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: title, description: _desc, area: _area, project: _project, rememberDefaults: true }) });
-          const j = await r.json().catch(() => null);
-          if (!r.ok || !j || !j.file) throw new Error('create');
-          _noteTaskDefaults(_area, _project);
+          const res = await ccbCreateTaskChecked({ title: title, description: _desc, area: _area, project: _project, rememberDefaults: true });   // [TASK_DUPCHECK_V1]
+          if (res.cancelled) { showToast('Task not created', 'info'); return; }
+          const j = res.j;
+          if (!res.ok || !j || !j.file) throw new Error('create');
+          if (!res.existing) _noteTaskDefaults(_area, _project);
           const ok = await _rtPost(j.file, rid);
           if (!ok) throw new Error('link');
-          try { await _trApply({ taskId: String(j.id || ''), taskTitle: String(j.title || title), roomKey: rid, sessionId: rid, existingTask: false }); } catch (e) {}
+          try { await _trApply({ taskId: String(j.id || ''), taskTitle: String(j.title || title), roomKey: rid, sessionId: rid, existingTask: !!res.existing }); } catch (e) {}
           _rtSyncChip();
-          showToast('Task created and room linked', 'success');
+          showToast(res.existing ? ('Merged into task-' + j.id + ' and room linked') : 'Task created and room linked', 'success');
         } catch (e) {
           showToast('Could not create/link the task. Try again.', 'error');
         }
@@ -5205,6 +5361,8 @@
   // Already associated? Opened-from-task (pendingTaskLink) or any existing task_rooms link.
   function roomAlreadyLinked() {
     if (pendingTaskLink) return true;
+    if (_pendingProjectRoom && _pendingProjectRoom.draftRoomId === String(currentRoomId || '')) return true;   // [PROJECTS_V2]
+    if (_projRoomName()) return true;   // [PROJECTS_V2] a project room is linked to its project
     try { return _rtLinkedTasks().length > 0; } catch (e) { return false; }
   }
   // >>> RS_CREATE_DEFER_V1 — "Create a new task" without a spinner: send now, create later.
@@ -5392,13 +5550,13 @@
     const draw = function () {
       const listEl = p.querySelector('#rs-list'); if (!listEl) return;
       const q = (searchEl.value || '').toLowerCase().trim();
-      const rows = all.filter(function (t) { return !q || (String(t.title || '').toLowerCase().indexOf(q) >= 0 || String(t.id || '').indexOf(q) >= 0); });
+      const rows = all.filter(function (t) { return !q || (taskLabel(t).toLowerCase().indexOf(q) >= 0 || String(t.id || '').indexOf(q) >= 0); });
       if (!rows.length) { listEl.innerHTML = '<div style="opacity:.6;padding:8px">No matches.</div>'; return; }
       listEl.innerHTML = '';
       rows.slice(0, 200).forEach(function (t) {
         const row = document.createElement('button');
         row.style.cssText = 'text-align:left;cursor:pointer;padding:8px 10px;border-radius:8px;border:1px solid #374151;background:#1f2937;color:#e5e7eb';
-        row.textContent = 'task-' + (t.id || '?') + ' · ' + (t.title || '(untitled)');
+        row.textContent = 'task-' + (t.id || '?') + ' · ' + (taskLabel(t) || '(untitled)');
         row.onclick = function () { submitRoomStart('linked', String(t.file || ''), { taskId: String(t.id || ''), taskTitle: String(t.title || ''), existingTask: true }); };
         listEl.appendChild(row);
       });
@@ -5512,16 +5670,15 @@
 
   function _rsInheritGenerate(t) {   // TASKROOM_PARENT_PREFIX_V2: generate subtitle, then show the naming step
     var openingText = (_roomStartPending && _roomStartPending.text) ? String(_roomStartPending.text) : '';
-    var p = _rsPanel();
-    if (p) {
-      p.innerHTML = '<div style="display:flex;align-items:center;gap:10px;padding:18px 4px 22px">' +
-        '<div style="font-size:20px">✨</div>' +
-        '<div><div style="font-size:14px;font-weight:600">Generating subtitle…</div>' +
-        '<div style="font-size:12px;opacity:.65;margin-top:2px">Summarising this investigation in a few words.</div></div></div>';
-    }
+    // [ROOMSTART_BG_SUBTITLE_V1] no "Generating subtitle…" interstitial — hide the modal and
+    // generate the Haiku subtitle silently in the background, then pop the naming step back up.
+    var _m = document.getElementById('roomstart-task-modal');
+    if (_m) _m.style.display = 'none';
     _ttFetch({ text: openingText }).then(function (d) {
       if (!_roomStartPending) return;   // cancelled meanwhile
       var sub = (d && (d.title || d.fallback)) || _ttFallback(openingText) || String(t.title || '');
+      var _m2 = document.getElementById('roomstart-task-modal');
+      if (_m2) _m2.style.display = 'flex';
       _rsInheritNameView(t, sub);
     });
   }
@@ -5602,13 +5759,13 @@
       if (title.length < 3) { if (errEl) errEl.textContent = 'The title must be at least 3 characters.'; return; }
       createBtn.disabled = true; createBtn.textContent = 'Creating…';
       const _area = areaField.getValue(), _project = projField.getValue();
-      fetch(API_BASE + '/tasks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: title, description: (descEl.value || '').trim(), area: _area, project: _project, rememberDefaults: true }) })
-        .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
+      ccbCreateTaskChecked({ title: title, description: (descEl.value || '').trim(), area: _area, project: _project, rememberDefaults: true })   // [TASK_DUPCHECK_V1]
         .then(function (res) {
+          if (res.cancelled) { createBtn.disabled = false; createBtn.textContent = 'Create & send'; return; }
           if (!res.ok || !res.j || !res.j.file) throw new Error((res.j && res.j.error) || 'error');
-          _noteTaskDefaults(_area, _project);
+          if (!res.existing) _noteTaskDefaults(_area, _project);
           // Task created; the association + send is a SEPARATE step that never re-creates.
-          submitRoomStart('created', String(res.j.file || ''), { taskId: String(res.j.id || ''), taskTitle: String(res.j.title || title), existingTask: false });
+          submitRoomStart('created', String(res.j.file || ''), { taskId: String(res.j.id || ''), taskTitle: String(res.j.title || title), existingTask: !!res.existing });
         })
         .catch(function () { createBtn.disabled = false; createBtn.textContent = 'Create & send'; if (errEl) errEl.textContent = 'Could not create the task. Try again.'; });
     };
@@ -7278,12 +7435,28 @@
                       : (Number(t.answered_questions) || 0) > 0 ? 'green' : 'none';
 
   const TS_KEY = 'taskloop.tasks.v1';
+  // [SORT_CHAIN_V1] Stable multi-level sort. The clicked column becomes the primary
+  // key; previously-used columns are retained as tie-breakers in most-recent-first
+  // order, so re-sorting keeps the prior order within each equal-value subsection.
+  function normSortChain(s) {
+    let chain = [];
+    if (s && Array.isArray(s.sortChain)) {
+      for (const e of s.sortChain) if (e && typeof e.col === 'string' && e.col) chain.push({ col: e.col, dir: e.dir === 'desc' ? 'desc' : 'asc' });
+    } else if (s && typeof s.sort === 'string' && s.sort) {
+      chain.push({ col: s.sort, dir: s.dir === 'desc' ? 'desc' : 'asc' });
+    }
+    const seen = new Set();
+    return chain.filter(e => seen.has(e.col) ? false : (seen.add(e.col), true));
+  }
   function loadTaskState() {
     let s = {};
     try { s = JSON.parse(localStorage.getItem(TS_KEY) || '{}'); } catch (_) {}
+    const sortChain = normSortChain(s);
+    const primary = sortChain[0] || null;
     return {
-      sort:   s.sort || '',
-      dir:    s.dir === 'desc' ? 'desc' : 'asc',
+      sortChain,
+      sort:   primary ? primary.col : '',
+      dir:    primary ? primary.dir : (s.dir === 'desc' ? 'desc' : 'asc'),
       date:   ['pending','pending-exc','today','past','no-date','all'].includes(s.date) ? s.date : 'pending',
       status: Array.isArray(s.status) ? s.status : [],
       area:   Array.isArray(s.area) ? s.area : [],
@@ -7310,9 +7483,12 @@
   // Coerce an arbitrary object into the canonical taskState shape (also clones arrays).
   function normState(s) {
     s = (s && typeof s === 'object') ? s : {};
+    const sortChain = normSortChain(s);
+    const primary = sortChain[0] || null;
     return {
-      sort:    typeof s.sort === 'string' ? s.sort : '',
-      dir:     s.dir === 'desc' ? 'desc' : 'asc',
+      sortChain,
+      sort:    primary ? primary.col : '',
+      dir:     primary ? primary.dir : (s.dir === 'desc' ? 'desc' : 'asc'),
       date:    PRESET_DATE_VALS.includes(s.date) ? s.date : 'pending',
       status:  asStrArr(s.status),
       area:    asStrArr(s.area),
@@ -7331,7 +7507,7 @@
   function stateSig(s) {
     s = normState(s);
     return JSON.stringify({
-      sort: s.sort, dir: s.dir, date: s.date,
+      sortChain: s.sortChain, sort: s.sort, dir: s.dir, date: s.date,
       status: [...s.status].sort(), area: [...s.area].sort(), type: [...s.type].sort(),
       person: [...s.person].sort(), project: [...s.project].sort(), flags: [...s.flags].sort(),
     });
@@ -7426,17 +7602,24 @@
     if (taskState.project.length) list = list.filter(t => taskState.project.includes(t.project || '__none__'));
     if (taskState.flags.length)   list = list.filter(t => { const tf = Array.isArray(t.flags) ? t.flags : []; return taskState.flags.some(f => f === '__none__' ? tf.length === 0 : tf.includes(f)); });
     const q = taskSearch.trim().toLowerCase();
-    if (q) list = list.filter(t => (t.title || '').toLowerCase().includes(q) || String(t.id ?? '').includes(q));
-    if (taskState.sort) {
-      const col = taskState.sort, mul = taskState.dir === 'desc' ? -1 : 1;
-      const val = t => col === 'priority' ? (t.priority === '' || t.priority == null || Number.isNaN(parseInt(t.priority, 10)) ? -1 : parseInt(t.priority, 10))
+    if (q) list = list.filter(t => taskLabel(t).toLowerCase().includes(q) || String(t.id ?? '').includes(q));   // [PROJECTS_V2] prefix is searchable
+    const sortChain = (Array.isArray(taskState.sortChain) && taskState.sortChain.length)
+      ? taskState.sortChain
+      : (taskState.sort ? [{ col: taskState.sort, dir: taskState.dir }] : []);
+    if (sortChain.length) {
+      const val = (t, col) => col === 'priority' ? (t.priority === '' || t.priority == null || Number.isNaN(parseInt(t.priority, 10)) ? -1 : parseInt(t.priority, 10))
                      : col === 'status'   ? rankOf(t.status)
                      : col === 'id'       ? (Number.isNaN(parseInt(t.id, 10)) ? 0 : parseInt(t.id, 10))  // [TASK333] # column sorts task numbers numerically, not 1,10,2
+                     : col === 'title'    ? taskLabel(t).toLowerCase()   // [PROJECTS_V2] sort on the prefixed label
                      : String(t[col] || '').toLowerCase();
       list.sort((a, b) => {
-        const va = val(a), vb = val(b);
-        return ((va < vb ? -1 : va > vb ? 1 : 0) * mul) ||
-          String(a.id).localeCompare(String(b.id), undefined, { numeric: true });
+        for (const { col, dir } of sortChain) {   // [SORT_CHAIN_V1] primary first, prior sorts as tie-breakers
+          const mul = dir === 'desc' ? -1 : 1;
+          const va = val(a, col), vb = val(b, col);
+          const c = (va < vb ? -1 : va > vb ? 1 : 0) * mul;
+          if (c) return c;
+        }
+        return String(a.id).localeCompare(String(b.id), undefined, { numeric: true });
       });
     }
     return list;
@@ -7448,8 +7631,9 @@
       const res = await fetch(`${API_BASE}/tasks/${encodeURIComponent(file)}/update`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fields }) });
       const data = await res.json();
-      if (res.ok && data.ok) loadTasks(); else showToast('Update failed: ' + (data.error || res.status), 'error');
-    } catch (e) { showToast('Update failed: ' + e.message, 'error'); }
+      if (res.ok && data.ok) { loadTasks(); return true; }   // [INBOX_DEFER_V1] callers can await the outcome
+      showToast('Update failed: ' + (data.error || res.status), 'error'); return false;
+    } catch (e) { showToast('Update failed: ' + e.message, 'error'); return false; }
   }
   async function loadFlagPresets() {
     try {
@@ -7493,7 +7677,7 @@
       const res = await fetch(`${API_BASE}/tasks/${encodeURIComponent(file)}/reorder`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ move }) });
       const data = await res.json();
-      if (res.ok && data.ok) { taskState.sort = ''; saveTaskState(); loadTasks(); }
+      if (res.ok && data.ok) { taskState.sort = ''; taskState.dir = 'asc'; taskState.sortChain = []; saveTaskState(); loadTasks(); }
       else showToast('Reorder failed: ' + (data.error || res.status), 'error');
     } catch (e) { showToast('Reorder failed: ' + e.message, 'error'); }
   }
@@ -7507,12 +7691,18 @@
       else showToast('Delete failed: ' + (data.error || res.status), 'error');
     } catch (e) { showToast('Delete failed: ' + e.message, 'error'); }
   }
-  function deferTask(t, days) {
-    const d = new Date(); d.setDate(d.getDate() + days);
-    updateTaskFields(t.file, { scheduled: d.toISOString().slice(0, 10) });
-    showToast('Scheduled forward ' + days + ' day' + (days > 1 ? 's' : ''), 'info');
+  // [INBOX_DEFER_V1] today + N as a calendar date in Buenos Aires (was UTC via toISOString, a day late after 21:00 ART)
+  function baDateStr(addDays) {
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Argentina/Buenos_Aires' }).format(new Date());
+    const d = new Date(today + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + (addDays || 0));
+    return d.toISOString().slice(0, 10);
   }
-  function scheduleTaskDate(t, anchor) {
+  function deferTask(t, days) {
+    const p = updateTaskFields(t.file, { scheduled: baDateStr(days) });
+    showToast('Scheduled forward ' + days + ' day' + (days > 1 ? 's' : ''), 'info');
+    return p;
+  }
+  function scheduleTaskDate(t, anchor, onDone) {   // [INBOX_DEFER_V1] onDone(ok, date) is optional
     document.querySelectorAll('.task-menu, .area-picker, .date-picker').forEach(m => m.remove());
     const menu = document.createElement('div');
     menu.className = 'task-menu date-picker';
@@ -7522,7 +7712,7 @@
     const head = document.createElement('div'); head.className = 'task-menu-head'; head.textContent = 'Schedule forward to date'; menu.appendChild(head);
     const inp = document.createElement('input');
     inp.type = 'date';
-    inp.value = /^\d{4}-\d{2}-\d{2}$/.test(t.scheduled || '') ? t.scheduled : new Date().toISOString().slice(0, 10);
+    inp.value = /^\d{4}-\d{2}-\d{2}$/.test(t.scheduled || '') ? t.scheduled : baDateStr(0);
     inp.style.cssText = 'margin:8px;padding:6px;font-size:14px';
     menu.appendChild(inp);
     const act = document.createElement('div'); act.className = 'flag-actions';
@@ -7531,7 +7721,7 @@
     const save = document.createElement('button'); save.type = 'button'; save.className = 'tf-ok'; save.textContent = 'Save';
     save.addEventListener('click', (e) => {
       e.stopPropagation();
-      if (inp.value) { updateTaskFields(t.file, { scheduled: inp.value }); showToast('Scheduled for ' + inp.value, 'info'); }
+      if (inp.value) { const v = inp.value; Promise.resolve(updateTaskFields(t.file, { scheduled: v })).then(ok => { if (onDone) onDone(ok, v); }); showToast('Scheduled for ' + v, 'info'); }
       close();
     });
     act.appendChild(cancel); act.appendChild(save); menu.appendChild(act);
@@ -7652,7 +7842,7 @@
   function editProject(t) {
     document.querySelectorAll('.task-menu, .area-picker, .project-picker').forEach(m => m.remove());
     const projects = Array.from(new Set((lastTasks || []).map(x => x.project).filter(Boolean)))
-      .sort((a, b) => String(a).localeCompare(String(b)));
+      .sort((a, b) => String(a).localeCompare(String(b), undefined, { sensitivity: 'base' }));
     const menu = document.createElement('div');
     menu.className = 'task-menu project-picker';
     menu.style.cssText = 'position:fixed;left:50%;top:22%;transform:translateX(-50%);z-index:10000;max-height:64vh;overflow-y:auto';
@@ -7689,6 +7879,7 @@
     const menu = document.createElement('div');
     menu.className = 'task-menu person-picker';
     menu.style.cssText = 'z-index:10000';
+    menu.addEventListener('click', (e) => e.stopPropagation());
     const close = () => { menu.remove(); document.removeEventListener('click', onDoc, true); };
     const onDoc = (e) => { if (!menu.contains(e.target)) close(); };
     const item = (label, fn, cls) => {
@@ -7707,10 +7898,16 @@
       item((p === t.person ? '\u25cf ' : '\u00a0\u00a0\u00a0') + p, () => updateTaskFields(t.file, { person: p }));
     }
     const sepEl = document.createElement('div'); sepEl.className = 'task-menu-sep'; menu.appendChild(sepEl);
-    item('\u270e New person\u2026', () => {
-      const v = prompt('Assign "' + t.title + '" to:', t.person || '');
-      if (v !== null) updateTaskFields(t.file, { person: v.trim() });
-    });
+    const addWrap = document.createElement('div'); addWrap.className = 'flag-add';
+    const inp = document.createElement('input'); inp.type = 'text'; inp.placeholder = 'New person\u2026';
+    const addBtn = document.createElement('button'); addBtn.type = 'button'; addBtn.textContent = '\uFF0B';
+    const addNew = () => {
+      const v = inp.value.replace(/[\r\n,]+/g, ' ').trim(); if (!v) return;
+      close(); updateTaskFields(t.file, { person: v });
+    };
+    addBtn.addEventListener('click', (e) => { e.stopPropagation(); addNew(); });
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addNew(); } });
+    addWrap.appendChild(inp); addWrap.appendChild(addBtn); menu.appendChild(addWrap); inp.focus();
     if (t.person) item('\u2717 Unassign', () => updateTaskFields(t.file, { person: '' }), 'danger');
     document.body.appendChild(menu);
     anchorMenuTo(menu, anchor);
@@ -7809,6 +8006,7 @@
     item('✎ Rename…',       () => renameTask(t));
     item('⊞ Set area…',    () => editArea(t, anchor));
     item('🗂 Set project…', () => editProject(t));
+    if (!t.project_id && window.bridgePromoteTask) item('🧩 Make it a project…', () => window.bridgePromoteTask(t));   // [PROJECTS_V2]
     item('👤 Assign person…', () => editPerson(t, anchor));
     item('🚩 Flag for meeting…', () => editFlags(t));
     item('⚑ Set priority…', () => editPriority(t));
@@ -7825,6 +8023,7 @@
     sep();
     if (t.status === 'done') item('↺ Reopen', () => setTaskStatus(t, 'new'));
     else                     item('✓ Completed', () => setTaskStatus(t, 'done'));
+    item('🔀 Merge into…', () => openMergeDialog(t));   // [TASK_MERGE_V1]
     item('🗑 Delete', () => deleteTask(t), 'danger');
     document.body.appendChild(menu);
     const r = anchor.getBoundingClientRect();
@@ -7929,7 +8128,10 @@
   const _aggTitles = { working: "Associated rooms: working", completed: "Associated rooms: all completed", question: "Associated rooms: a question awaits you", stalled: "Associated rooms: stalled / needs a look", idle: "Associated rooms: idle", waiting: "Associated rooms: waiting on you" };
   function _aggStatusOf(t) {
     if (t && (Number(t.oq) || 0) > 0) return "question";
-    const keys = (t && Array.isArray(t.rooms) ? t.rooms : []).map(function (r) { return String((r && r.room_key) || ""); }).filter(Boolean);
+    // [ROOM_DROPDOWN_HIDE_V1] exclude per-browser hidden rooms so the dot matches the dropdown/list.
+    var _hidden = null;
+    try { _hidden = new Set(JSON.parse(localStorage.getItem('ccb-hidden-rooms::' + ((t && t.hk) || '')) || '[]')); } catch (e) { _hidden = null; }
+    const keys = (t && Array.isArray(t.rooms) ? t.rooms : []).filter(function (r) { return !(_hidden && _hidden.has(String((r && (r.rid || r.room_key)) || ''))); }).map(function (r) { return String((r && r.room_key) || ""); }).filter(Boolean);
     let best = null, bi = 99;
     keys.forEach(function (k) { const st = (String(k) === String(_liveTurnRoom)) ? "working" : (_roomMonitorStatus[k] || {}).status; const i = _aggOrder.indexOf(st); if (i >= 0 && i < bi) { bi = i; best = st; } }); /* [AGG_LIVE_TURN_V1] */
     return best;
@@ -7990,6 +8192,13 @@
   function _showRoomPopover(t, anchor) {
     _closeRoomPopover();
     var rooms = Array.isArray(t.rooms) ? t.rooms : [];
+    // [ROOM_DROPDOWN_HIDE_V1] respect the same per-browser hidden-rooms set used by the inline
+    // "Associated rooms" list (ROOM_HIDE_V1) so the dot dropdown lists only un-hidden rooms.
+    try {
+      var _HKEY = 'ccb-hidden-rooms::' + (t.file || t.id || '');
+      var _hidden = new Set(JSON.parse(localStorage.getItem(_HKEY) || '[]'));
+      rooms = rooms.filter(function (rm) { return !_hidden.has(String((rm && (rm.rid || rm.room_key)) || '')); });
+    } catch (e) {}
     var items = rooms.map(function (rm) { var k = String((rm && rm.room_key) || ""); return { k: k, st: (_roomMonitorStatus[k] || {}) }; }).filter(function (it) { return it.k; });
     items.sort(function (a, b) { var ia = _aggOrder.indexOf(a.st.status); var ib = _aggOrder.indexOf(b.st.status); if (ia < 0) ia = 99; if (ib < 0) ib = 99; return ia - ib; });
     var pop = document.createElement("div");
@@ -8030,7 +8239,7 @@
     try { _startRoomMonitorPolling(); } catch (e) {}
     _startAggRestyle();
     const el = document.createElement("span");
-    el.setAttribute("data-ccb-agg", JSON.stringify({ rooms: (Array.isArray(t.rooms) ? t.rooms.map(function (r) { return { room_key: r.room_key }; }) : []), oq: (Number(t.open_questions) || 0) }));
+    el.setAttribute("data-ccb-agg", JSON.stringify({ rooms: (Array.isArray(t.rooms) ? t.rooms.map(function (r) { return { room_key: r.room_key, rid: r.rid }; }) : []), oq: (Number(t.open_questions) || 0), hk: (t.file || t.id || "") }));
     _applyAggDot(el);
     el.setAttribute("data-ccb-agg-click", "1"); el.addEventListener("click", function (e) { e.stopPropagation(); try { var rooms = Array.isArray(t.rooms) ? t.rooms : []; if (rooms.length > 1) { _showRoomPopover(t, el); return; } /* [Q_CLICK_ANYDOT_V1] single room */ var order = ["question", "stalled", "working", "waiting", "idle", "completed"]; var pick = null; for (var oi = 0; oi < order.length && !pick; oi++) { rooms.forEach(function (r) { var k = String((r && r.room_key) || ""); if (!pick && k && (_roomMonitorStatus[k] || {}).status === order[oi]) pick = k; }); } if (!pick && rooms.length) pick = String((rooms[0] && rooms[0].room_key) || ""); if (pick) { var sid = pick.indexOf("draft-") === 0 ? null : pick; try { window.__ccbT0 = performance.now(); window.__ccbSrc = "dot"; } catch (e0) {} collapseAllTasks(); enterRoom(pick, sid, { keepLayout: true }); if (window.innerWidth <= LAYOUT_MOBILE_BP) { var tp = document.getElementById("tasks-panel"); if (tp) { tp.classList.remove("tasks-panel-visible"); tp.classList.add("tasks-panel-hidden"); } var bt = document.getElementById("btn-tasks"); if (bt) bt.classList.remove("active"); try { writeLayout({ t: 0 }); } catch (err2) {} } return; } openTaskDetails(t); } catch (err) { try { openTaskDetails(t); } catch (e2) {} } });
     return el;
@@ -8207,6 +8416,191 @@
     f.appendChild(l); f.appendChild(b); detail.appendChild(f);
   }
 
+  // ── [DECISION_CARDS_V1] Decisions queue: everything task rooms are waiting on Peter for ──
+  // Structured decision cards (editable draft → Approve / Send back / Reject) plus plain
+  // pending room questions, P0 first. A decision is saved via /tasks/decisions/{id}/decide
+  // and injected straight into the room that asked (answer-resume), which wakes at once.
+  const DC_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  async function dcFetch() {
+    try { const r = await fetch(`${API_BASE}/tasks/decisions`, { cache: 'no-store' }); return r.ok ? await r.json() : null; } catch (e) { return null; }
+  }
+  function dcSetBadge(n) {
+    const b = document.getElementById('decisions-count'); if (!b) return;
+    b.textContent = n > 0 ? String(n) : ''; b.style.display = n > 0 ? '' : 'none';
+    const btn = document.getElementById('btn-decisions'); if (btn) btn.title = n > 0 ? (n + (n === 1 ? ' decision' : ' decisions') + ' waiting on you') : 'Decisions: nothing waiting on you';
+  }
+  async function dcRefreshBadge() { const d = await dcFetch(); if (d) dcSetBadge((d.pending || []).length); }
+  async function dcResumeRoom(roomKey, message, taskFile) {
+    if (!DC_UUID.test(String(roomKey || ''))) return 'saved';
+    try {
+      const rr = await (await fetch(`${API_BASE}/room/answer-resume`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sid: roomKey, answer: message }) })).json();
+      if (rr && rr.ran) { try { _roomMonitorStatus[roomKey] = { status: 'working', task_file: taskFile || '', idle_min: -1, detail: 'processing your decision' }; _updateRoomDots(); } catch (e) {} return 'ran'; }
+      if (rr && rr.busy) return 'busy';
+      return 'saved';
+    } catch (e) { return 'noresume'; }
+  }
+  function openDecisions() {
+    const ov = document.createElement('div'); ov.className = 'task-confirm-overlay'; ov.style.zIndex = '100000';
+    const box = document.createElement('div'); box.className = 'task-confirm task-details';
+    box.style.cssText = 'max-width:860px;width:94%;max-height:90vh;display:flex;flex-direction:column;text-align:left;gap:12px';
+    const el = (tag, css, txt) => { const n = document.createElement(tag); if (css) n.style.cssText = css; if (txt != null) n.textContent = txt; return n; };
+    const head = el('div', 'display:flex;justify-content:space-between;align-items:center;gap:8px');
+    const ttl = el('div', 'font-weight:600;font-size:15px', 'Decisions waiting on you');
+    const x = el('button', 'flex:0 0 auto', '✕'); x.className = 'tc-cancel';
+    head.appendChild(ttl); head.appendChild(x);
+    const body = el('div', 'overflow:auto;display:flex;flex-direction:column;gap:12px;flex:1 1 auto');
+    // [SIDE_PANELS_V1] With the panel manager loaded, the board opens as a side panel (no overlay).
+    const _inPanel = !!window.bridgePanels;
+    if (_inPanel && window.bridgePanels.isOpen('decisions')) return;
+    box.appendChild(head); box.appendChild(body);
+    if (_inPanel) {
+      box.classList.add('sp-dc');
+      const rf = el('button', 'flex:0 0 auto;margin-left:auto', '↻'); rf.className = 'tc-cancel'; rf.title = 'Reload'; rf.onclick = () => render();
+      head.insertBefore(rf, x);
+      window.bridgePanels.mount('decisions', box, () => close());
+    } else { ov.appendChild(box); document.body.appendChild(ov); }
+    const close = () => { if (_inPanel) { box.remove(); window.bridgePanels.closed('decisions'); } else ov.remove(); document.removeEventListener('keydown', esc); dcRefreshBadge(); };
+    function esc(e) { if (e.key !== 'Escape') return; if (_inPanel && /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || '')) return; close(); }
+    x.addEventListener('click', close); ov.addEventListener('click', (e) => { if (e.target === ov) close(); });
+    document.addEventListener('keydown', esc);
+
+    const lbl = (s) => el('div', 'font-size:11px;text-transform:uppercase;letter-spacing:.05em;opacity:.6;margin-bottom:2px', s);
+    const block = (label, text, color) => { const b = el('div', `border-left:3px solid ${color || 'rgba(127,127,127,.4)'};padding:2px 0 2px 10px;font-size:13px;white-space:pre-wrap;word-break:break-word`); b.appendChild(lbl(label)); b.appendChild(el('div', '', text)); return b; };
+    const input = (label, val, full) => { const w = el('label', `display:flex;flex-direction:column;gap:3px;min-width:0${full ? ';grid-column:1/-1' : ''}`); w.appendChild(lbl(label)); const i = el('input', 'font:inherit;font-size:13px;padding:6px 8px;width:100%;box-sizing:border-box'); i.type = 'text'; i.value = val || ''; w.appendChild(i); return [w, i]; };
+    const prioTag = (p) => { const n = (p === null || p === undefined || p === '') ? null : Number(p); const t = el('span', `font:600 11px ui-monospace,monospace;border-radius:4px;padding:1px 6px;color:#fff;background:${n === 0 ? '#c0362c' : 'rgba(127,127,127,.6)'}`, n === null ? 'P?' : 'P' + n); return t; };
+    const toast = (res, verb) => showToast(res === 'ran' ? `▶ ${verb} — the room is working on it now` : res === 'busy' ? `✓ ${verb} — the room is mid-turn; it will pick it up` : `✓ ${verb} (saved; the room could not be woken automatically)`, 'info');
+
+    function cardEl(q, done) {
+      const c = q.card || {}; const a = c.action || {}; const dec = q.decision || {};
+      const wrap = el('div', `border:1px solid rgba(127,127,127,.35);border-left:4px solid ${done ? 'rgba(80,200,120,.7)' : 'var(--accent)'};border-radius:8px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;${done ? 'opacity:.7' : ''}`);
+      const top = el('div', 'display:flex;flex-wrap:wrap;gap:6px 10px;align-items:baseline');
+      top.appendChild(prioTag(q.priority));
+      top.appendChild(el('span', 'font-weight:600;font-size:14px;word-break:break-word', `#${q.task_no} · ${q.task_title || ''}`));
+      top.appendChild(el('span', 'font-size:11px;opacity:.55', String(q.created_at || '').replace('T', ' ').slice(0, 16)));
+      if (done) top.appendChild(el('span', 'font-size:11px;font-weight:600;color:rgb(60,170,100)', ({ approve: 'Approved', redraft: 'Sent back', reject: 'Rejected', superseded: 'Superseded' }[dec.choice] || 'Answered') + (dec.edited ? ' (edited)' : '')));
+      if (q.file) { const open = el('a', 'margin-left:auto;font-size:12px;color:var(--accent);cursor:pointer', 'Task details ↗'); open.onclick = () => { try { if (!_inPanel) close(); const t = (typeof _tasksCache !== 'undefined' && Array.isArray(_tasksCache)) ? _tasksCache.find(z => z.file === q.file) : null; openTaskDetails(t || { file: q.file, title: q.task_title }); } catch (e) {} }; top.appendChild(open); }
+      wrap.appendChild(top);
+
+      if (q.kind !== 'decision') {   // plain room question: answer in place
+        wrap.appendChild(el('div', 'font-size:13px;white-space:pre-wrap;word-break:break-word', q.question));
+        if (done) return wrap;
+        const ta = el('textarea', 'font:inherit;font-size:13px;line-height:1.4;padding:8px 10px;min-height:90px;resize:vertical;width:100%;box-sizing:border-box'); ta.placeholder = 'Type your answer…';
+        const send = el('button', 'align-self:flex-start', 'Send answer to room'); send.className = 'tc-ok';
+        send.onclick = async () => {
+          const v = ta.value.trim(); if (!v) { showToast('Type an answer first', 'error'); return; }
+          send.disabled = true;
+          const ok = await (async () => { try { const r = await fetch(`${API_BASE}/tasks/${encodeURIComponent(q.file)}/questions/${q.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ answer: v }) }); return r.ok; } catch (e) { return false; } })();
+          if (!ok) { send.disabled = false; showToast('⚠ Could not save your answer. Try again.', 'error'); return; }
+          toast(await dcResumeRoom(String(q.asked_by || '').replace(/^room:/, ''), v, q.file), 'Answer sent');
+          render();
+        };
+        wrap.appendChild(ta); wrap.appendChild(send);
+        return wrap;
+      }
+
+      const grid = el('div', 'display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px 14px');
+      if (c.goal) grid.appendChild(block('Overall goal', c.goal, 'var(--accent)'));
+      if (c.objective) grid.appendChild(block('Immediate objective', c.objective, 'var(--accent)'));
+      if (c.next) grid.appendChild(block('Next step', c.next, 'rgba(110,168,254,.8)'));   // [NEXT_THEN_V1]
+      if (c.then) grid.appendChild(block('Then', c.then, 'rgba(110,168,254,.5)'));
+      wrap.appendChild(grid);
+      if (c.happened) wrap.appendChild(block('What happened', c.happened));
+      if (c.assumptions && c.assumptions.length) { const b = el('div', 'border-left:3px solid rgba(230,160,40,.8);padding:2px 0 2px 10px;font-size:13px'); b.appendChild(lbl('Assumptions made')); const ul = el('ul', 'margin:2px 0 0;padding-left:18px'); c.assumptions.forEach(s => ul.appendChild(el('li', '', s))); b.appendChild(ul); wrap.appendChild(b); }
+      if (c.question) wrap.appendChild(block('Question', c.question, 'rgba(230,160,40,.8)'));
+      if (c.recommendation) wrap.appendChild(block('Room recommends', c.recommendation, 'rgba(80,200,120,.8)'));
+
+      if (done) {
+        if (dec.draft) wrap.appendChild(block((dec.subject || 'Draft') + (dec.edited ? ' (your edited version)' : ''), dec.draft));
+        if (dec.note) wrap.appendChild(block('Your note', dec.note, 'rgba(230,160,40,.8)'));
+        if (dec.chase_date) wrap.appendChild(block('Follow up if no reply by', new Date(dec.chase_date + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'short' }), 'rgba(110,168,254,.8)'));   // [CHASE_DATE_V1]
+        return wrap;
+      }
+      const isPark = a.type === 'park';   // [SENT_PARK_V1] "you sent an email: park until when?"
+      const hasAction = !isPark && !!(a.draft || a.to || a.subject);
+      let iTo, iCc, iSub, ta, iChase;
+      if (hasAction) {
+        wrap.appendChild(block('Proposed action', a.label || 'Email'));
+        const g = el('div', 'display:grid;grid-template-columns:1fr 1fr;gap:8px');
+        let w; [w, iTo] = input('To', a.to); g.appendChild(w); [w, iCc] = input('Cc', a.cc); g.appendChild(w); [w, iSub] = input('Subject', a.subject, true); g.appendChild(w);
+        wrap.appendChild(g);
+        const tw = el('label', 'display:flex;flex-direction:column;gap:3px'); tw.appendChild(lbl('Draft (edit freely)'));
+        ta = el('textarea', 'font:inherit;font-size:13px;line-height:1.5;padding:8px 10px;min-height:260px;resize:vertical;width:100%;box-sizing:border-box'); ta.value = a.draft || ''; tw.appendChild(ta); wrap.appendChild(tw);
+      }
+      if (isPark) wrap.appendChild(block('Proposed action', a.label || 'Park this task until a follow-up date', 'rgba(110,168,254,.8)'));   // [SENT_PARK_V1]
+      if (hasAction || isPark) {
+        // [CHASE_DATE_V1] Peter sets when the room chases if there's no reply (room suggests; default 3 working days).
+        const addWorkDays = (n) => { const d = new Date(); d.setHours(12, 0, 0, 0); let k = 0; while (k < n) { d.setDate(d.getDate() + 1); const w = d.getDay(); if (w !== 0 && w !== 6) k++; } return d; };
+        const ymd = (d) => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+        const cw = el('div', 'display:flex;flex-direction:column;gap:4px;border-left:3px solid rgba(110,168,254,.8);padding:2px 0 2px 10px');
+        cw.appendChild(lbl('Follow up if no reply by'));
+        const crow = el('div', 'display:flex;flex-wrap:wrap;gap:6px;align-items:center');
+        iChase = el('input', 'font:inherit;font-size:13px;padding:5px 8px'); iChase.type = 'date'; iChase.min = ymd(addWorkDays(1));
+        const sugg = Number(a.chase_days) > 0 ? Number(a.chase_days) : 3;
+        iChase.value = ymd(addWorkDays(sugg));
+        const wday = el('span', 'font-size:12px;opacity:.7');
+        const showDay = () => { const v = iChase.value; wday.textContent = v ? new Date(v + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'short' }) : 'no follow-up date'; };
+        iChase.addEventListener('input', showDay); crow.appendChild(iChase); crow.appendChild(wday);
+        [[2, '2 days'], [3, '3 days'], [5, '1 week'], [10, '2 weeks']].forEach(([n, t]) => { const b = el('button', 'font-size:11px;padding:2px 8px', t); b.type = 'button'; b.className = 'tc-cancel'; b.title = n + ' working days from today'; b.onclick = () => { iChase.value = ymd(addWorkDays(n)); showDay(); }; crow.appendChild(b); });
+        cw.appendChild(crow); showDay();
+        if (isPark) cw.appendChild(el('div', 'font-size:12px;opacity:.65', 'Suggested ' + sugg + ' working day' + (sugg === 1 ? '' : 's') + (a.chase_reason ? ': ' + a.chase_reason : '') + '. "Park" moves the task to this date; its room is woken that morning if there is still no reply.'));
+        else cw.appendChild(el('div', 'font-size:12px;opacity:.65', 'Room suggests ' + sugg + ' working day' + (sugg === 1 ? '' : 's') + (a.chase_reason ? ': ' + a.chase_reason : (Number(a.chase_days) > 0 ? '' : ' (default)')) + '. On Approve the room parks with this date and the park-waker wakes it that morning.'));
+        wrap.appendChild(cw);
+      }
+      const note = el('textarea', 'font:inherit;font-size:13px;padding:6px 8px;min-height:44px;resize:vertical;width:100%;box-sizing:border-box'); note.placeholder = 'Notes for the room (needed for Send back)';
+      wrap.appendChild(note);
+      const row = el('div', 'display:flex;flex-wrap:wrap;gap:8px');
+      const bA = el('button', '', isPark ? 'Park until this date' : 'Approve'); bA.className = 'tc-ok';
+      const bS = el('button', '', 'Send back to room'); bS.className = 'tc-cancel';
+      const bR = el('button', isPark ? '' : 'color:#c0362c', isPark ? "Don't park" : 'Reject'); bR.className = 'tc-cancel';
+      row.appendChild(bA); if (!isPark) row.appendChild(bS); row.appendChild(bR); wrap.appendChild(row);
+      if (isPark) note.placeholder = 'Optional note for the room';
+      const decide = async (choice) => {
+        if (choice === 'redraft' && !note.value.trim()) { showToast('Add a note so the room knows what to change', 'error'); note.focus(); return; }
+        if (isPark && choice === 'approve' && !(iChase && iChase.value)) { showToast('Pick a follow-up date first', 'error'); return; }
+        if (choice === 'reject' && !isPark && !confirm('Reject this card? The room will not take the proposed action.')) return;
+        bA.disabled = bS.disabled = bR.disabled = true;
+        const payload = { choice, note: note.value.trim() };
+        if (hasAction) Object.assign(payload, { to: iTo.value.trim(), cc: iCc.value.trim(), subject: iSub.value.trim(), draft: ta.value });
+        if ((hasAction || isPark) && choice === 'approve' && iChase && iChase.value) payload.chase_date = iChase.value;   // [CHASE_DATE_V1][SENT_PARK_V1]
+        let res = null;
+        try { const r = await fetch(`${API_BASE}/tasks/decisions/${q.id}/decide`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }); res = r.ok ? await r.json() : null; } catch (e) {}
+        if (!res || !res.ok) { bA.disabled = bS.disabled = bR.disabled = false; showToast('⚠ Could not save your decision. Nothing was sent to the room. Try again.', 'error'); return; }
+        if (isPark) { showToast(choice === 'approve' ? '✓ Parked until ' + iChase.value : '✓ Left where it is', 'info'); if (res.room) dcResumeRoom(res.room, res.message, q.file); render(); return; }   // [SENT_PARK_V1]
+        toast(await dcResumeRoom(res.room, res.message, q.file), { approve: 'Approved', redraft: 'Sent back', reject: 'Rejected' }[choice]);
+        render();
+      };
+      bA.onclick = () => decide('approve'); bS.onclick = () => decide('redraft'); bR.onclick = () => decide('reject');
+      return wrap;
+    }
+
+    async function render() {
+      body.innerHTML = ''; body.appendChild(el('div', 'font-size:12px;opacity:.6', 'Loading…'));
+      const d = await dcFetch();
+      body.innerHTML = '';
+      if (!d) { body.appendChild(el('div', 'font-size:13px;opacity:.7', 'Could not load decisions. Try again in a moment.')); return; }
+      const pend = d.pending || [], rec = d.recent || [];
+      dcSetBadge(pend.length);
+      ttl.textContent = pend.length ? `Decisions waiting on you (${pend.length})` : 'Decisions waiting on you';
+      body.appendChild(el('div', 'font-size:12px;opacity:.65', 'Cards from task rooms, P0 first. Edit anything, then Approve, Send back with notes, or Reject. Your decision goes straight back to the room; nothing is sent from here.'));
+      if (!pend.length) body.appendChild(el('div', 'font-size:13px;padding:14px;border:1px dashed rgba(127,127,127,.4);border-radius:8px;opacity:.75', 'Nothing is waiting on you.'));
+      pend.forEach(q => body.appendChild(cardEl(q, false)));
+      if (rec.length) {
+        const det = document.createElement('details'); det.style.cssText = 'margin-top:6px';
+        const sm = document.createElement('summary'); sm.textContent = `Recently decided (${rec.length})`; sm.style.cssText = 'cursor:pointer;font-size:12px;opacity:.7';
+        det.appendChild(sm); const lw = el('div', 'display:flex;flex-direction:column;gap:10px;margin-top:8px'); rec.forEach(q => lw.appendChild(cardEl(q, true))); det.appendChild(lw); body.appendChild(det);
+      }
+    }
+    render();
+  }
+  setTimeout(() => {
+    const b = document.getElementById('btn-decisions');
+    if (b && !b.dataset.dcWired) { b.dataset.dcWired = '1'; b.addEventListener('click', (e) => { e.preventDefault(); if (window.bridgePanels) window.bridgePanels.toggle('decisions'); else openDecisions(); }); }   // [SIDE_PANELS_V1]
+    dcRefreshBadge(); setInterval(dcRefreshBadge, 60000);
+  }, 0);
+  window.openDecisions = openDecisions;
+  // [INBOX_DEFER_V1] used by the 📥 Inbox Triage page (inbox-triage.js) for its ⏰ Defer menu
+  window.bridgeLoadTasks = function () { return loadTasks(); }; window.bridgeTaskUpdate = updateTaskFields; window.bridgeDeferTask = deferTask; window.bridgeScheduleTaskDate = scheduleTaskDate; window.bridgeBaDate = baDateStr;
+
   function openTaskDetails(t) {
     const base = `${API_BASE}/tasks/${encodeURIComponent(t.file)}`;
     const ov = document.createElement('div'); ov.className = 'task-confirm-overlay'; ov.style.zIndex = '100000';
@@ -8214,7 +8608,7 @@
     box.style.cssText = 'max-width:720px;width:92%;max-height:88vh;display:flex;flex-direction:column;text-align:left;gap:12px';
     const head = document.createElement('div');
     head.style.cssText = 'display:flex;justify-content:space-between;align-items:center;gap:8px';
-    const ttl = document.createElement('div'); ttl.textContent = t.title || t.file;
+    const ttl = document.createElement('div'); ttl.textContent = taskLabel(t) || t.file;   // [PROJECTS_V2]
     ttl.style.cssText = 'font-weight:600;font-size:14px;word-break:break-word';
     const x = document.createElement('button'); x.textContent = '✕'; x.className = 'tc-cancel'; x.style.flex = '0 0 auto';
     // Jump straight to this task's live room (autonomy per-task room = full
@@ -8312,6 +8706,29 @@
       }
     }
 
+    // [REQ_TASK_FIELDS_V1] Next step and Done-when, editable (both required: never blank).
+    {
+      const nsSec = el('div'); bodyWrap.appendChild(nsSec);
+      nsSec.appendChild(secTitle('Next step and done when'));
+      const icss = 'width:100%;box-sizing:border-box;padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg-input,var(--bg-msg));color:var(--text);font:inherit;font-size:13px;margin:2px 0 8px';
+      const lbl = (s) => el('div', 'font-size:12px;opacity:.7', s);
+      const nIn = document.createElement('input'); nIn.style.cssText = icss; nIn.maxLength = 500; nIn.value = t.next_step || ''; nIn.className = 'td-next-step'; nIn.placeholder = 'The very next action';
+      const dIn = document.createElement('input'); dIn.style.cssText = icss; dIn.maxLength = 500; dIn.value = t.done_when || ''; dIn.className = 'td-done-when'; dIn.placeholder = 'What finished looks like';
+      nsSec.appendChild(lbl('Next step')); nsSec.appendChild(nIn);
+      nsSec.appendChild(lbl('Done when')); nsSec.appendChild(dIn);
+      const sv = document.createElement('button'); sv.textContent = 'Save'; sv.className = 'tc-ok td-steps-save'; sv.style.cssText = 'font-size:12px;padding:4px 12px';
+      sv.addEventListener('click', async () => {
+        const nv = nIn.value.trim(), dv = dIn.value.trim();
+        if (!nv || !dv) { showToast('Next step and done-when are both required', 'error'); return; }
+        const f = {}; if (nv !== (t.next_step || '')) f.next_step = nv; if (dv !== (t.done_when || '')) f.done_when = dv;
+        if (!Object.keys(f).length) { showToast('No changes', 'info'); return; }
+        sv.disabled = true;
+        if (await updateTaskFields(t.file, f)) { Object.assign(t, f); showToast('Saved', 'info'); }
+        sv.disabled = false;
+      });
+      nsSec.appendChild(sv);
+    }
+
     // Questions  [TASK_QUESTIONS_UI_V1] — agent asks, Peter answers, in place.
     const qSec = el('div'); bodyWrap.appendChild(qSec);
     function qAnswerBox(row, q){
@@ -8396,6 +8813,9 @@
           row.appendChild(el('div', 'font-size:11px;opacity:.5;margin-top:3px', `answered ${fmt(q.answered_at)}`));
           const edit = el('button', 'margin-top:6px', 'Edit answer'); edit.className = 'tc-cancel';
           edit.onclick = () => qAnswerBox(row, q); row.appendChild(edit);
+        } else if (q.kind === 'decision') {   // [DECISION_CARDS_V1] cards are decided in the Decisions queue
+          const go = el('button', 'margin-top:6px', 'Open in Decisions'); go.className = 'tc-ok';
+          go.onclick = () => { close(); try { openDecisions(); } catch (e) {} }; row.appendChild(go);
         } else {
           qAnswerBox(row, q);
         }
@@ -8534,7 +8954,7 @@
       [dir, src, fn, fa, to, subj, date, link, bta, save].forEach(n => fw.appendChild(n));
       mailSec.appendChild(fw);
       addBtn.onclick = () => { fw.style.display = fw.style.display === 'none' ? 'flex' : 'none'; };
-      save.onclick = async () => { if (await jsend(`${base}/emails`, 'POST', { direction: dir.value, source: src.value, from_name: fn.value, from_addr: fa.value, to_addr: to.value, subject: subj.value, email_date: date.value, permalink: link.value, body: bta.value })) renderEmails(); };
+      save.onclick = async () => { if (await jsend(`${base}/emails`, 'POST', { direction: dir.value, source: src.value, from_name: fn.value, from_addr: fa.value, to_addr: to.value, subject: subj.value, email_date: date.value, permalink: link.value, body: bta.value, match_confidence: 'confirmed', match_method: 'task_panel' })) renderEmails(); };   // [EMAIL_ROUTE_V1] Peter added it by hand = confirmed match
       const data = await jget(`${base}/emails`); const list = (data && data.emails) || [];
       if (!list.length){ mailSec.appendChild(el('div', 'font-size:12px;opacity:.5', 'No related emails yet.')); return; }
       const lw = el('div', 'display:flex;flex-direction:column;gap:6px'); mailSec.appendChild(lw);
@@ -8546,7 +8966,15 @@
         const dt = el('div', 'flex:0 0 auto;font-size:11px;opacity:.55', fmt(m.email_date));
         const del = el('button', 'flex:0 0 auto;background:none;border:none;color:inherit;opacity:.4;cursor:pointer;font-size:15px', '×');
         del.onclick = async (e) => { e.stopPropagation(); if (await jsend(`${base}/emails/${m.id}`, 'DELETE')) renderEmails(); };
-        top.appendChild(badge); top.appendChild(line); top.appendChild(dt); top.appendChild(del);
+        top.appendChild(badge); top.appendChild(line);
+        // [EMAIL_ROUTE_V1] room-routing status of a received email
+        if (m.route && m.route.status) {
+          const RL = { delivered: '↪ room woken', queued: '⏳ queued for room', delivering: '⏳ delivering', no_room: '⏳ waiting: no room', low_confidence: '? unsure match', uncertain: '⚠ check room', failed: '⚠ not delivered', self: '↪ room recorded it', disabled: 'routing off' };
+          const rb = el('span', 'flex:0 0 auto;font-size:10px;padding:1px 6px;border-radius:4px;background:rgba(120,150,255,.18)', RL[m.route.status] || m.route.status);
+          rb.title = (m.route.reason || '') + (m.route.room_key ? ' · room ' + m.route.room_key : '');
+          top.appendChild(rb);
+        }
+        top.appendChild(dt); top.appendChild(del);
         const detail = el('div', 'display:none;margin-top:8px;font-size:12px;border-top:1px solid rgba(255,255,255,.1);padding-top:8px');
         detail.appendChild(el('div', 'opacity:.6;margin-bottom:6px;word-break:break-word', `${m.source ? ('[' + m.source + '] ') : ''}${m.from_name || ''} <${m.from_addr || ''}>${m.to_addr ? (' → ' + m.to_addr) : ''}`));
         if (m.permalink){ const a = el('a', 'display:inline-block;margin-bottom:6px;font-size:12px', 'Open original'); a.href = m.permalink; a.target = '_blank'; detail.appendChild(a); }
@@ -8656,6 +9084,251 @@
     });
   }
 
+  // ── [TASK_MERGE_V1] Merge one task into another  +  [TASK_DUPCHECK_V1] create-time duplicate prompt ──
+  // Backed by Laravel: POST /tasks/{file}/merge {into, dry_run}, POST /tasks/{file}/absorb,
+  // POST /tasks/dup-check, POST /tasks {linkTo}. All DOM is built with textContent (no HTML injection).
+  function _tmEl(tag, css, text) { const e = document.createElement(tag); if (css) e.style.cssText = css; if (text != null) e.textContent = text; return e; }
+  function _tmBtn(label, cls, fn) {
+    const b = document.createElement('button'); b.type = 'button'; b.className = cls; b.textContent = label;
+    b.addEventListener('click', (e) => { e.stopPropagation(); fn(b); }); return b;
+  }
+  function _tmPri(p) { return (p === '' || p == null) ? '' : ' · P' + p; }
+  function _tmOverlay(onClose) {
+    const ov = document.createElement('div'); ov.className = 'task-confirm-overlay'; ov.style.zIndex = '100003';
+    const box = document.createElement('div'); box.className = 'task-confirm'; box.style.maxWidth = '540px';
+    box.addEventListener('click', (e) => e.stopPropagation());
+    ov.appendChild(box); document.body.appendChild(ov);
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(false); } };
+    const close = (v) => { document.removeEventListener('keydown', onKey, true); ov.remove(); if (onClose) onClose(v); };
+    ov.addEventListener('click', (e) => { if (e.target === ov) close(false); });
+    document.addEventListener('keydown', onKey, true);
+    return { ov, box, close };
+  }
+  async function _tmDupCheck(title, description, exclude) {
+    try {
+      const r = await fetch(API_BASE + '/tasks/dup-check', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: title || '', description: description || '', exclude: exclude || '' }) });
+      if (!r.ok) return [];
+      const j = await r.json();
+      return Array.isArray(j.matches) ? j.matches : [];
+    } catch (e) { return []; }
+  }
+  const _TM_ROW = 'display:flex;align-items:center;gap:8px;padding:8px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px;background:var(--bg-msg)';
+  const _TM_SMALL = 'font-size:11px;color:var(--text-dim);line-height:1.4';
+  const _TM_BTN = 'border-radius:6px;padding:5px 10px;font-size:12px;cursor:pointer;font-family:inherit;border:1px solid var(--border);white-space:nowrap';
+
+  // Ask before creating a task that looks like an existing OPEN one.
+  // Resolves {action:'create'|'link'|'merge'|'cancel', match}.
+  async function ccbDupGate(title, description) {
+    const matches = await _tmDupCheck(title, description, '');
+    if (!matches.length) return { action: 'create' };
+    return new Promise((resolve) => {
+      let decided = null;
+      const ui = _tmOverlay(() => resolve(decided || { action: 'cancel' }));
+      const pick = (d) => { decided = d; ui.close(true); };
+      const top = matches[0];
+      ui.box.appendChild(_tmEl('div', 'font-size:15px;font-weight:600;color:var(--text);margin-bottom:4px', 'Looks like #' + top.id));
+      ui.box.appendChild(_tmEl('div', 'font-size:12px;color:var(--text-dim);margin-bottom:12px;line-height:1.45',
+        '“' + title + '” may already be an open task. Merge adds your title and description to the existing task instead of creating a new one. Link creates the new task and marks the two as related.'));
+      for (const m of matches) {
+        const row = _tmEl('div', _TM_ROW);
+        const info = _tmEl('div', 'flex:1;min-width:0');
+        info.appendChild(_tmEl('div', 'font-size:13px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap', '#' + m.id + ' ' + m.title));
+        info.appendChild(_tmEl('div', _TM_SMALL, (m.status || 'new') + _tmPri(m.priority) + (m.area ? ' · ' + m.area : '') + ' · ' + Math.round((m.score || 0) * 100) + '% match'));
+        row.appendChild(info);
+        const mb = _tmBtn('Merge into #' + m.id, '', () => pick({ action: 'merge', match: m }));
+        mb.style.cssText = _TM_BTN + ';background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600';
+        const lb = _tmBtn('Link', '', () => pick({ action: 'link', match: m }));
+        lb.style.cssText = _TM_BTN + ';background:none;color:var(--text)';
+        row.appendChild(mb); row.appendChild(lb);
+        ui.box.appendChild(row);
+      }
+      const btns = _tmEl('div'); btns.className = 'task-confirm-btns'; btns.style.marginTop = '12px';
+      btns.appendChild(_tmBtn('Cancel', 'tc-cancel', () => pick({ action: 'cancel' })));
+      const ca = _tmBtn('Create anyway', 'tc-cancel', () => pick({ action: 'create' }));
+      ca.style.color = 'var(--text)';
+      btns.appendChild(ca);
+      ui.box.appendChild(btns);
+    });
+  }
+
+  // [REQ_TASK_FIELDS_V1] #910: a new task needs priority, area, next step and done-when.
+  // Whatever the create form did not collect is asked for here, in one small dialog with
+  // required inputs, before anything is saved. Resolves to the completed payload, or null
+  // when Peter cancels. Exposed for projects.js.
+  const _RTF_KEYS = ['priority', 'area', 'next_step', 'done_when'];
+  function ccbRequireTaskFields(payload) {
+    payload = Object.assign({}, payload || {});
+    const has = (k) => payload[k] !== undefined && payload[k] !== null && String(payload[k]).trim() !== '';
+    if (_RTF_KEYS.every(has)) return Promise.resolve(payload);
+    return new Promise((resolve) => {
+      let result = null;
+      const ui = _tmOverlay(() => resolve(result));
+      const box = ui.box; box.classList.add('rtf-box');
+      box.appendChild(_tmEl('div', 'font-size:15px;font-weight:600;color:var(--text);margin-bottom:2px', 'New task: ' + (payload.title || '')));
+      box.appendChild(_tmEl('div', _TM_SMALL + ';margin-bottom:10px', 'Every task needs these four before it is saved.'));
+      const lab = (txt) => _tmEl('label', 'display:block;font-size:12px;color:var(--text-dim);margin:8px 0 3px', txt);
+      const inpCss = 'width:100%;box-sizing:border-box;padding:7px 9px;border-radius:6px;border:1px solid var(--border);background:var(--bg-input,var(--bg-msg));color:var(--text);font:inherit;font-size:13px';
+      const row = _tmEl('div', 'display:flex;gap:10px');
+      const c1 = _tmEl('div', 'flex:0 0 130px'), c2 = _tmEl('div', 'flex:1 1 auto;min-width:0');
+      c1.appendChild(lab('Priority'));
+      const pri = document.createElement('select'); pri.required = true; pri.style.cssText = inpCss; pri.id = 'rtf-priority';
+      [['', 'Choose…'], ['0', 'P0 urgent'], ['1', 'P1 high'], ['2', 'P2 normal'], ['3', 'P3 low']].forEach(([v, l]) => { const o = document.createElement('option'); o.value = v; o.textContent = l; pri.appendChild(o); });
+      pri.value = has('priority') ? String(payload.priority) : '';
+      c1.appendChild(pri);
+      c2.appendChild(lab('Area'));
+      const area = document.createElement('input'); area.required = true; area.style.cssText = inpCss; area.id = 'rtf-area'; area.placeholder = 'e.g. Adlux';
+      const dl = document.createElement('datalist'); dl.id = 'rtf-area-list';
+      let areas = []; try { areas = Array.from(new Set((lastTasks || []).map(t => String(t.area || '').trim()).filter(Boolean))).sort(); } catch (e) {}
+      areas.forEach(a => { const o = document.createElement('option'); o.value = a; dl.appendChild(o); });
+      area.setAttribute('list', dl.id); area.value = has('area') ? String(payload.area) : '';
+      c2.appendChild(area); c2.appendChild(dl);
+      row.appendChild(c1); row.appendChild(c2); box.appendChild(row);
+      box.appendChild(lab('Next step'));
+      const next = document.createElement('input'); next.required = true; next.style.cssText = inpCss; next.id = 'rtf-next'; next.maxLength = 500;
+      next.placeholder = 'The very next action, e.g. Email Kerry for a quote'; next.value = has('next_step') ? String(payload.next_step) : '';
+      box.appendChild(next);
+      box.appendChild(lab('Done when'));
+      const dw = document.createElement('input'); dw.required = true; dw.style.cssText = inpCss; dw.id = 'rtf-done-when'; dw.maxLength = 500;
+      dw.placeholder = 'What finished looks like, e.g. Kerry\u2019s valuation is signed off'; dw.value = has('done_when') ? String(payload.done_when) : '';
+      box.appendChild(dw);
+      const err = _tmEl('div', 'color:#fca5a5;font-size:12px;min-height:16px;margin-top:8px', '');
+      box.appendChild(err);
+      const btns = _tmEl('div'); btns.className = 'task-confirm-btns'; btns.style.marginTop = '6px';
+      btns.appendChild(_tmBtn('Cancel', 'tc-cancel', () => ui.close(false)));
+      const ok = _tmBtn('Create task', 'tc-ok', () => {
+        const vals = { priority: pri.value, area: area.value.trim(), next_step: next.value.trim(), done_when: dw.value.trim() };
+        const miss = [['priority', 'priority'], ['area', 'area'], ['next_step', 'next step'], ['done_when', 'done-when']].filter(([k]) => !vals[k]).map(([, l]) => l);
+        if (miss.length) { err.textContent = 'Please fill in: ' + miss.join(', ') + '.'; return; }
+        result = Object.assign(payload, vals); ui.close(true);
+      });
+      ok.id = 'rtf-ok';
+      ok.style.cssText = _TM_BTN + ';background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600';
+      btns.appendChild(ok); box.appendChild(btns);
+      box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') { e.preventDefault(); ok.click(); } });
+      setTimeout(() => { try { (_RTF_KEYS.map(k => ({ priority: pri, area: area, next_step: next, done_when: dw })[k]).find(el => !el.value) || next).focus(); } catch (e) {} }, 30);
+    });
+  }
+  window.bridgeRequireTaskFields = ccbRequireTaskFields;
+
+  // Every create-a-task path goes through here. Returns {ok, j, existing, cancelled}.
+  // existing=true means the request was merged into an existing task (j = that task).
+  async function ccbCreateTaskChecked(payload) {
+    const full = await ccbRequireTaskFields(payload);   // [REQ_TASK_FIELDS_V1]
+    if (!full) return { cancelled: true };
+    payload = full;
+    const gate = await ccbDupGate(payload.title, payload.description || '');
+    if (gate.action === 'cancel') return { cancelled: true };
+    if (gate.action === 'merge') {
+      const r = await fetch(API_BASE + '/tasks/' + encodeURIComponent(gate.match.file) + '/absorb', { method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: payload.title, description: payload.description || '' }) });
+      const j = await r.json().catch(() => null);
+      return { ok: r.ok, j: j, existing: true };
+    }
+    const body = Object.assign({}, payload);
+    if (gate.action === 'link') body.linkTo = gate.match.file;
+    const r = await fetch(API_BASE + '/tasks', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => null);
+    return { ok: r.ok, j: j, existing: !!(j && j.deduped) };
+  }
+  function ccbCreatedToast(res) {
+    const j = res.j || {};
+    if (res.existing) return 'Merged into task ' + j.id;
+    return j.linked ? ('Task ' + j.id + ' created and linked to #' + j.linked) : ('Task ' + j.id + ' created');
+  }
+
+  // "Merge into…": pick the task to KEEP, preview what moves, confirm, merge.
+  function openMergeDialog(t) {
+    const ui = _tmOverlay();
+    const render = () => {
+      ui.box.innerHTML = '';
+      ui.box.appendChild(_tmEl('div', 'font-size:15px;font-weight:600;color:var(--text);margin-bottom:4px', 'Merge #' + t.id + ' into…'));
+      ui.box.appendChild(_tmEl('div', 'font-size:12px;color:var(--text-dim);margin-bottom:10px;line-height:1.45',
+        'Pick the task to KEEP. “' + t.title + '” will be closed as “Merged into #…”, and its rooms, emails, questions, images, notes, objective and description move to the task you pick.'));
+      const inp = document.createElement('input'); inp.type = 'text'; inp.placeholder = 'Search open tasks by number or title…';
+      inp.style.cssText = 'width:100%;box-sizing:border-box;background:var(--bg-msg);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:8px 10px;font-size:13px;font-family:inherit;margin-bottom:8px';
+      ui.box.appendChild(inp);
+      const list = _tmEl('div', 'max-height:340px;overflow-y:auto');
+      ui.box.appendChild(list);
+      const btns = _tmEl('div'); btns.className = 'task-confirm-btns'; btns.style.marginTop = '10px';
+      btns.appendChild(_tmBtn('Cancel', 'tc-cancel', () => ui.close(false)));
+      ui.box.appendChild(btns);
+      const open = (Array.isArray(lastTasks) ? lastTasks : []).filter(x => x.file !== t.file && x.status !== 'done');
+      let suggested = [];
+      const row = (x, extra) => {
+        const r = _tmEl('div', _TM_ROW + ';cursor:pointer');
+        const info = _tmEl('div', 'flex:1;min-width:0');
+        info.appendChild(_tmEl('div', 'font-size:13px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap', '#' + x.id + ' ' + x.title));
+        info.appendChild(_tmEl('div', _TM_SMALL, (x.status || 'new') + _tmPri(x.priority) + (x.area ? ' · ' + x.area : '') + (extra || '')));
+        r.appendChild(info);
+        r.addEventListener('mouseenter', () => { r.style.borderColor = 'var(--accent)'; });
+        r.addEventListener('mouseleave', () => { r.style.borderColor = 'var(--border)'; });
+        r.addEventListener('click', (e) => { e.stopPropagation(); confirmStep(x); });
+        return r;
+      };
+      const draw = () => {
+        list.innerHTML = '';
+        const q = inp.value.trim().toLowerCase().replace(/^#/, '');
+        if (!q && suggested.length) {
+          list.appendChild(_tmEl('div', _TM_SMALL + ';margin:2px 0 6px;font-weight:600', 'Likely duplicates'));
+          suggested.forEach(m => list.appendChild(row(m, ' · ' + Math.round((m.score || 0) * 100) + '% match')));
+          list.appendChild(_tmEl('div', _TM_SMALL + ';margin:10px 0 6px;font-weight:600', 'All open tasks'));
+        }
+        const hits = open.filter(x => !q || String(x.id).toLowerCase().startsWith(q) || String(x.title || '').toLowerCase().includes(q)).slice(0, 60);
+        if (!hits.length) list.appendChild(_tmEl('div', _TM_SMALL, 'No open task matches.'));
+        hits.forEach(x => list.appendChild(row(x)));
+      };
+      inp.addEventListener('input', draw);
+      draw();
+      setTimeout(() => { try { inp.focus(); } catch (e) {} }, 0);
+      _tmDupCheck(t.title, [t.description, t.objective].filter(Boolean).join('\n'), t.file).then(ms => {
+        suggested = ms.filter(m => m.file !== t.file);
+        if (ui.ov.isConnected && !inp.value.trim()) draw();
+      });
+    };
+    const confirmStep = async (k) => {
+      ui.box.innerHTML = '';
+      ui.box.appendChild(_tmEl('div', 'font-size:13px;color:var(--text-dim)', 'Checking what will move…'));
+      let d = null;
+      try {
+        const r = await fetch(API_BASE + '/tasks/' + encodeURIComponent(t.file) + '/merge', { method: 'POST',
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ into: k.file, dry_run: true }) });
+        d = await r.json().catch(() => null);
+        if (!r.ok || !d || !d.ok) throw new Error((d && d.error) || ('HTTP ' + r.status));
+      } catch (e) { showToast('Merge check failed: ' + e.message, 'error'); render(); return; }
+      ui.box.innerHTML = '';
+      ui.box.appendChild(_tmEl('div', 'font-size:15px;font-weight:600;color:var(--text);margin-bottom:10px', 'Merge #' + t.id + ' into #' + k.id + '?'));
+      const names = { task_rooms: 'room', task_emails: 'email', task_questions: 'question', task_images: 'image', task_objectives: 'objective', task_progress: 'progress note', push_jobs: 'reminder', whatsapp_messages: 'WhatsApp message' };
+      const parts = Object.keys(d.will_move || {}).filter(key => d.will_move[key] > 0).map(key => d.will_move[key] + ' ' + (names[key] || key) + (d.will_move[key] > 1 ? 's' : ''));
+      const lines = [
+        'Keep: #' + k.id + ' ' + k.title,
+        'Close: #' + t.id + ' ' + t.title + ' (marked done as “Merged into #' + k.id + '”, not deleted)',
+        'Moves: ' + (parts.length ? parts.join(', ') : 'no linked rooms, emails or questions'),
+        'Its notes, objective and description are appended to #' + k.id + ' under “Merged from #' + t.id + '”.',
+        'Priority after merge: ' + (d.new_priority === null || d.new_priority === undefined ? 'none' : 'P' + d.new_priority),
+      ];
+      lines.forEach(s => ui.box.appendChild(_tmEl('div', 'font-size:13px;color:var(--text);line-height:1.5;margin-bottom:4px', s)));
+      const btns = _tmEl('div'); btns.className = 'task-confirm-btns'; btns.style.marginTop = '14px';
+      btns.appendChild(_tmBtn('Back', 'tc-cancel', () => render()));
+      btns.appendChild(_tmBtn('Merge', 'tc-ok', async (b) => {
+        b.disabled = true; b.textContent = 'Merging…';
+        try {
+          const r = await fetch(API_BASE + '/tasks/' + encodeURIComponent(t.file) + '/merge', { method: 'POST',
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ into: k.file }) });
+          const j = await r.json().catch(() => null);
+          if (!r.ok || !j || !j.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
+          ui.close(true);
+          showToast('Merged #' + t.id + ' into #' + k.id, 'success');
+          try { openTasks.delete(t.file); } catch (e) {}
+          loadTasks();
+        } catch (e) { b.disabled = false; b.textContent = 'Merge'; showToast('Merge failed: ' + e.message, 'error'); }
+      }));
+      ui.box.appendChild(btns);
+    };
+    render();
+  }
+  // <<< [TASK_MERGE_V1] / [TASK_DUPCHECK_V1]
+
   function toggleRequiresDesktop(t) { updateTaskFields(t.file, { requires_desktop: t.requires_desktop ? '' : 'true' }); }
   // A queued task = fully scoped but deliberately parked; the row renders green.
   function isQueued(t) { return t.queued === true || t.queued === 'yes' || t.queued === 'true' || t.queued === '1'; }
@@ -8689,6 +9362,7 @@
     row.className = 'task-row ' + statusClass(t.status);
     if (isQueued(t)) row.classList.add('queued');
     if (t.person) row.classList.add('delegated');
+    if (t.person) { const _pc = personColor(t.person); if (_pc) { row.style.background = _pc + '40'; row.style.borderLeft = '3px solid ' + _pc; } }
     if (openTasks.has(t.file)) row.classList.add('open');
     try { row.dataset.roomKeys = JSON.stringify((Array.isArray(t.rooms) ? t.rooms : []).map(function(rm){ return String(rm && rm.room_key || ''); })); } catch (e) {}   // [ROOM_CURRENT_HL_ROW_V2] keys stashed; highlight applied by highlightCurrentRoomTask()
 
@@ -8714,7 +9388,7 @@
 
     const title = document.createElement('span');
     title.className = 'task-title-cell';
-    title.textContent = t.title;
+    title.textContent = taskLabel(t);   // [PROJECTS_V2] "<project> / <title>"
     if (t.session) { const c = document.createElement('span'); c.className = 'task-chat-dot'; c.textContent = ' 💬'; c.title = 'Has a chat thread'; title.appendChild(c); }
     const _tf = Array.isArray(t.flags) ? t.flags : [];
     if (_tf.length) { const fc = document.createElement('span'); fc.className = 'task-flags'; _tf.forEach(f => { const chip = document.createElement('span'); chip.className = 'task-flag'; chip.textContent = '🚩 ' + f; chip.title = 'Flagged for ' + f; fc.appendChild(chip); }); title.appendChild(fc); }
@@ -8769,6 +9443,7 @@
     line.appendChild(idEl); line.appendChild(pri);
     line.appendChild(area); line.appendChild(title); line.appendChild(statusCell); line.appendChild(more);
     row.appendChild(line);
+    // [NEXT_THEN_V1] Next/Then moved into the expanded card ([STEPS_FOLDED_V1], Peter 8 Dec): folded shows the name only.
 
     const detail = document.createElement('div');
     detail.className = 'task-detail';
@@ -8787,6 +9462,11 @@
       const b = document.createElement('span'); b.className = 'tr-field-val'; b.textContent = value;
       f.appendChild(l); f.appendChild(b); detail.appendChild(f);
     };
+    if (t.status !== 'done') {   // [STEPS_FOLDED_V1] next / then / done-when, only when expanded
+      addField('Next', t.next_step, 'tr-next');
+      addField('Then', t.then_step, 'tr-then');
+      addField('Done when', t.done_when, 'tr-done-when');
+    }
     addField('Objective', t.objective, 'tr-objective');
     renderInlineRooms(detail, t);   // [TASK_ROOMS_UI_V1] conference-room links, right after Objective
     addField('Description', t.description, 'tr-desc');
@@ -8811,6 +9491,11 @@
   }
 
   // ── Filter dropdown menus ──
+  // ── Per-person colour swatches (browser-local) ──
+  const PERSON_COLOR_KEY = 'ccb-person-colors';
+  function loadPersonColors() { try { return JSON.parse(localStorage.getItem(PERSON_COLOR_KEY) || '{}') || {}; } catch (e) { return {}; } }
+  function personColor(name) { const m = loadPersonColors(); return (name && m[name]) || ''; }
+  function setPersonColor(name, color) { const m = loadPersonColors(); if (color) m[name] = color; else delete m[name]; try { localStorage.setItem(PERSON_COLOR_KEY, JSON.stringify(m)); } catch (e) {} }
   function renderCheckMenu(menuEl, options, selected, onChange, labelFn, allLabel, optRender, masterToggle) {
     if (!menuEl) return;
     const temp = new Set(selected);
@@ -8947,7 +9632,7 @@
   function buildFilterMenus(tasks) {
     const noneLabel = v => v === '__none__' ? '(unassigned)' : v;
     const optsFor = key => {
-      const vals = Array.from(new Set(tasks.map(t => t[key]).filter(Boolean))).sort();
+      const vals = Array.from(new Set(tasks.map(t => t[key]).filter(Boolean))).sort((a, b) => String(a).localeCompare(String(b), undefined, { sensitivity: 'base' }));   // [PROJECTS_V2] case-insensitive
       return vals.concat(tasks.some(t => !t[key]) ? ['__none__'] : []);
     };
     const menuOpen = id => { const m = $(id); return m && !m.classList.contains('hidden'); };
@@ -8968,7 +9653,17 @@
         row.appendChild(document.createTextNode(' ' + opt));
       }, true);
     if (!menuOpen('tf-person-menu')) renderCheckMenu($('tf-person-menu'), optsFor('person'), taskState.person,
-      sel => { taskState.person = sel; saveTaskState(); renderTasks(lastTasks); }, noneLabel, 'All People', null, true);
+      sel => { taskState.person = sel; saveTaskState(); renderTasks(lastTasks); }, noneLabel, 'All People', (row, opt) => {
+        row.appendChild(document.createTextNode(' ' + noneLabel(opt)));
+        if (opt === '__none__') return;
+        const sw = document.createElement('input');
+        sw.type = 'color'; sw.value = personColor(opt) || '#888888';
+        sw.title = 'Colour for ' + opt;
+        sw.style.cssText = 'margin-left:auto;width:22px;height:18px;border:none;background:none;padding:0;cursor:pointer;flex:none';
+        sw.addEventListener('click', (e) => e.stopPropagation());
+        sw.addEventListener('input', (e) => { e.stopPropagation(); setPersonColor(opt, sw.value); renderTasks(lastTasks); });
+        row.appendChild(sw);
+      }, true);
     if (!menuOpen('tf-project-menu')) renderCheckMenu($('tf-project-menu'), optsFor('project'), taskState.project,
       sel => { taskState.project = sel; saveTaskState(); renderTasks(lastTasks); }, noneLabel, 'All Projects', null, true);
     const flagOpts = (() => { const set = new Set(flagPresets); tasks.forEach(t => (Array.isArray(t.flags) ? t.flags : []).forEach(f => f && set.add(f))); const arr = Array.from(set).sort(); return arr.concat(tasks.some(t => !(Array.isArray(t.flags) && t.flags.length)) ? ['__none__'] : []); })();
@@ -8985,13 +9680,15 @@
 
   // ── Sort-header arrows ──
   function updateSortHeader() {
+    const chain = Array.isArray(taskState.sortChain) ? taskState.sortChain : [];
+    const arrow = d => d === 'desc' ? ' ▼' : ' ▲';
     document.querySelectorAll('#tasks-thead .th[data-sort]').forEach(th => {
       const col = th.getAttribute('data-sort');
       let base = th.getAttribute('data-label');
       if (!base) { base = th.textContent.trim(); th.setAttribute('data-label', base); }
-      const active = taskState.sort === col;
-      th.classList.toggle('sorted', active);
-      th.textContent = base + (active ? (taskState.dir === 'desc' ? ' ▼' : ' ▲') : '');
+      const i = chain.findIndex(e => e.col === col);   // [SORT_CHAIN_V1] 0 = primary; >0 = tie-breaker rank
+      th.classList.toggle('sorted', i === 0);
+      th.textContent = i < 0 ? base : (i === 0 ? base + arrow(chain[0].dir) : base + arrow(chain[i].dir) + (i + 1));
     });
   }
 
@@ -9035,8 +9732,15 @@
     document.querySelectorAll('#tasks-thead .th[data-sort]').forEach(th => {
       th.addEventListener('click', () => {
         const col = th.getAttribute('data-sort');
-        if (taskState.sort === col) taskState.dir = taskState.dir === 'asc' ? 'desc' : 'asc';
-        else { taskState.sort = col; taskState.dir = 'asc'; }
+        let chain = Array.isArray(taskState.sortChain) ? taskState.sortChain.slice() : [];
+        if (chain[0] && chain[0].col === col) {            // re-click primary -> flip its direction
+          chain[0] = { col, dir: chain[0].dir === 'asc' ? 'desc' : 'asc' };
+        } else {                                           // new primary -> keep prior columns as tie-breakers
+          chain = chain.filter(e => e.col !== col);
+          chain.unshift({ col, dir: 'asc' });
+        }
+        taskState.sortChain = chain;
+        taskState.sort = chain[0].col; taskState.dir = chain[0].dir;
         saveTaskState(); renderTasks(lastTasks);
       });
     });
@@ -9044,6 +9748,110 @@
   wireTaskControls();
 
   // ── Render task list ──
+  // [PROJECT_NOTES_V1] Editable notes attached to a project name. Shown as a card
+  // at the top of the task list when the filter is narrowed to exactly ONE project.
+  const _projNotesCache = {};
+  // [PROJECT_NOTES_EDIT_PERSIST_V1] State so an open editor survives background
+  // task-list re-renders (the list wipes/rebuilds its DOM on every poll).
+  let _projNotesEditing = null;     // project name currently being edited
+  let _projNotesEditCardEl = null;  // the live card node while editing
+  let _projNotesEditTA = null;      // the open textarea
+  let _projNotesEditSel = null;     // [start,end] caret to restore after a re-render
+  function _singleSelectedProject() {
+    const p = (taskState.project || []).filter(x => x && x !== '__none__');
+    return p.length === 1 ? p[0] : null;
+  }
+  function renderProjectNotesCard(name) {
+    // [PROJECT_NOTES_EDIT_PERSIST_V1] If this project's notes are mid-edit, reuse the
+    // existing live card node so a background re-render can't wipe unsaved text.
+    if (_projNotesEditing === name && _projNotesEditCardEl) {
+      const ta = _projNotesEditTA;
+      if (ta) setTimeout(() => {
+        try { ta.focus(); if (_projNotesEditSel) ta.setSelectionRange(_projNotesEditSel[0], _projNotesEditSel[1]); } catch (_) {}
+      }, 0);
+      return _projNotesEditCardEl;
+    }
+    const card = document.createElement('div');
+    card.className = 'project-notes-card';
+    card.style.cssText = 'background:var(--bg-msg);border:1px solid var(--border);border-radius:4px;padding:7px 8px;margin:0 0 7px;';
+    function viewMode(notes) {
+      // [PROJECT_NOTES_EDIT_PERSIST_V1] Leaving edit mode — drop the edit refs.
+      if (_projNotesEditing === name) { _projNotesEditing = null; _projNotesEditCardEl = null; _projNotesEditTA = null; _projNotesEditSel = null; }
+      card.innerHTML = '';
+      const head = document.createElement('div');
+      head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;';
+      const h = document.createElement('div');
+      h.style.cssText = 'font-weight:700;font-size:12px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+      h.textContent = 'Project notes — ' + name;
+      const edit = document.createElement('button');
+      edit.textContent = '✎';
+      edit.title = 'Edit project notes';
+      edit.style.cssText = 'flex:none;background:none;border:1px solid var(--border);color:var(--text-dim);border-radius:3px;cursor:pointer;font-size:11px;line-height:1;padding:2px 6px;';
+      edit.onclick = () => editMode(notes);
+      head.appendChild(h); head.appendChild(edit);
+      const body = document.createElement('div');
+      if (notes && notes.trim()) {
+        body.style.cssText = 'font-size:11px;color:var(--text);white-space:pre-wrap;word-break:break-word;line-height:1.45;';
+        body.textContent = notes;
+      } else {
+        body.style.cssText = 'font-size:11px;color:var(--text-dim);font-style:italic;';
+        body.textContent = 'No notes yet — click ✎ to add a description for this project.';
+      }
+      card.appendChild(head); card.appendChild(body);
+    }
+    function editMode(notes) {
+      card.innerHTML = '';
+      // [PROJECT_NOTES_EDIT_PERSIST_V1] Mark this card as the live edit target so a
+      // background task-list re-render reuses it instead of discarding the editor.
+      _projNotesEditing = name; _projNotesEditCardEl = card;
+      const h = document.createElement('div');
+      h.style.cssText = 'font-weight:700;font-size:12px;color:var(--text);margin-bottom:4px;';
+      h.textContent = 'Project notes — ' + name;
+      const ta = document.createElement('textarea');
+      ta.value = notes || '';
+      ta.rows = 7;
+      ta.style.cssText = 'width:100%;box-sizing:border-box;background:var(--bg-dark);color:var(--text);border:1px solid var(--border);border-radius:3px;font-size:11px;font-family:inherit;line-height:1.45;padding:5px;resize:vertical;';
+      _projNotesEditTA = ta; _projNotesEditSel = [ta.value.length, ta.value.length];
+      const _trackSel = () => { _projNotesEditSel = [ta.selectionStart, ta.selectionEnd]; };
+      ta.addEventListener('input', _trackSel);
+      ta.addEventListener('keyup', _trackSel);
+      ta.addEventListener('click', _trackSel);
+      const bar = document.createElement('div');
+      bar.style.cssText = 'display:flex;gap:6px;justify-content:flex-end;margin-top:5px;';
+      const cancel = document.createElement('button');
+      cancel.textContent = 'Cancel';
+      cancel.style.cssText = 'background:none;border:1px solid var(--border);color:var(--text-dim);border-radius:3px;cursor:pointer;font-size:11px;padding:3px 9px;';
+      cancel.onclick = () => viewMode(_projNotesCache[name] || '');
+      const save = document.createElement('button');
+      save.textContent = 'Save';
+      save.style.cssText = 'background:var(--bg-user);border:1px solid var(--border);color:var(--text);border-radius:3px;cursor:pointer;font-size:11px;padding:3px 11px;';
+      save.onclick = async () => {
+        save.disabled = true; save.textContent = 'Saving…';
+        try {
+          const r = await fetch(`${API_BASE}/tasks/project-notes`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, notes: ta.value }) });
+          if (r.ok) { _projNotesCache[name] = ta.value; viewMode(ta.value); if (typeof showToast === 'function') showToast('Project notes saved', 'info'); }
+          else { save.disabled = false; save.textContent = 'Save'; if (typeof showToast === 'function') showToast('Save failed', 'error'); }
+        } catch (_) { save.disabled = false; save.textContent = 'Save'; if (typeof showToast === 'function') showToast('Save failed', 'error'); }
+      };
+      bar.appendChild(cancel); bar.appendChild(save);
+      card.appendChild(h); card.appendChild(ta); card.appendChild(bar);
+      ta.focus();
+    }
+    if (name in _projNotesCache) {
+      viewMode(_projNotesCache[name]);
+    } else {
+      const loading = document.createElement('div');
+      loading.style.cssText = 'font-size:11px;color:var(--text-dim);';
+      loading.textContent = 'Project notes — ' + name + ' · loading…';
+      card.appendChild(loading);
+      fetch(`${API_BASE}/tasks/project-notes?name=${encodeURIComponent(name)}`, { cache: 'no-store' })
+        .then(r => r.ok ? r.json() : { notes: '' })
+        .then(d => { const n = String(d.notes || ''); _projNotesCache[name] = n; viewMode(n); })
+        .catch(() => { _projNotesCache[name] = ''; viewMode(''); });
+    }
+    return card;
+  }
+
   function renderTasks(tasks) {
     if (!tasksListEl) return;
     buildFilterMenus(tasks);
@@ -9057,8 +9865,17 @@
     const list = applyTaskView(tasks);
     // Show the count of rows matching the CURRENT filter (single source of truth: applyTaskView).
     if (tasksCountEl) tasksCountEl.textContent = '(' + list.length + ')';
-    if (!list.length) { tasksListEl.innerHTML = '<div class="tasks-empty">No tasks match the current filters.</div>'; return; }
     tasksListEl.innerHTML = '';
+    // [PROJECT_NOTES_V1] One project filtered → show its editable notes card on top.
+    const _projForNotes = _singleSelectedProject();
+    if (_projForNotes) tasksListEl.appendChild(renderProjectNotesCard(_projForNotes));
+    if (!list.length) {
+      const e = document.createElement('div');
+      e.className = 'tasks-empty';
+      e.textContent = 'No tasks match the current filters.';
+      tasksListEl.appendChild(e);
+      return;
+    }
     for (const t of list) tasksListEl.appendChild(renderTaskRow(t));
     highlightCurrentRoomTask();   // [ROOM_CURRENT_HL_ROW_V2]
   }
@@ -9071,6 +9888,7 @@
       lastTasks = data.tasks || [];
       renderTasks(lastTasks);
       loadFlagPresets();
+      _refreshProjRooms();   // [PROJECTS_V2]
     } catch (_) {}
   }
 
@@ -9094,6 +9912,9 @@
   }
 
   function openTaskChat(t) {
+    // [PROJECTS_V2] Tasks in a project with a room use that room instead of their own.
+    const _pRoom = !t.session ? _projRoomForTask(t) : '';
+    if (_pRoom) { switchToSession(_pRoom); showToast('Opened the ' + (t.project || 'project') + ' room', 'info'); return; }
     if (t.session) {
       switchToSession(t.session);
       showToast('Reopened this task\'s chat', 'info');
@@ -9151,13 +9972,12 @@
     const title = taskNewTitle?.value.trim();
     if (!title) { taskNewTitle?.focus(); return; }
     try {
-      const res = await fetch(API_BASE + '/tasks', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title, description: taskNewDesc?.value.trim() || '' }),
-      });
-      const data = await res.json();
+      const cr = await ccbCreateTaskChecked({ title, description: taskNewDesc?.value.trim() || '' });   // [TASK_DUPCHECK_V1]
+      if (cr.cancelled) return;
+      const res = { ok: cr.ok, status: cr.ok ? 200 : 'error' };
+      const data = cr.j || {};
       if (res.ok && data.ok) {
-        showToast(`Task ${data.id} created`, 'success');
+        showToast(ccbCreatedToast(cr), 'success');
         toggleNewForm(false);
         loadTasks();
       } else {

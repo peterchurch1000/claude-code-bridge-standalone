@@ -6,7 +6,7 @@
   <title>Code Bridge</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg" />
   <script src="config.js"></script>
-  <link rel="stylesheet" href="style.css?v=roomhl-20261019" />
+  <link rel="stylesheet" href="style.css?v=inputgrip8-20261111" />
   <script>
   /* [ROOM_LAYOUT_V1] Pre-paint layout seed, part 1 (root state). Resolves the room id the
      same way app.js does (?room= -> #room= -> bridge_room_id) and applies that room's saved
@@ -169,12 +169,15 @@
     <div id="input-row">
       <input type="file" id="file-input" multiple class="sr-file-input" tabindex="-1"
         accept="image/*,application/pdf,text/*,.txt,.md,.csv,.json,.log,.xml,.yml,.yaml" />
-      <textarea
-        id="chat-input"
-        placeholder="Message Claude Code… (Enter to send, Shift+Enter for newline)"
-        rows="3"
-        autofocus
-      ></textarea>
+      <div id="chat-input-wrap">
+        <div id="chat-input-grip" title="Drag to resize · double-click to reset" aria-hidden="true"></div>
+        <textarea
+          id="chat-input"
+          placeholder="Message Claude Code… (Enter to send, Shift+Enter for newline)"
+          rows="3"
+          autofocus
+        ></textarea>
+      </div>
       <div id="input-buttons">
         <label id="btn-attach" for="file-input" role="button" tabindex="0"
           title="Attach a file or screenshot" aria-label="Attach a file or screenshot">+</label>
@@ -192,6 +195,8 @@
     <header id="tasks-header">
       <span class="tasks-title">Tasks <span id="tasks-count" class="tasks-count"></span></span>
       <div class="tasks-actions">
+        <button id="btn-inbox" title="Inbox triage">&#128229;<span id="inbox-count"></span></button><!-- [INBOX_TRIAGE_V1] -->
+        <button id="btn-decisions" title="Decisions waiting on you" style="position:relative">&#9878;<span id="decisions-count" style="display:none;position:absolute;top:-4px;right:-6px;min-width:15px;height:15px;padding:0 3px;border-radius:8px;background:#c0362c;color:#fff;font:600 10px/15px system-ui,sans-serif;text-align:center"></span></button>
         <button id="btn-tasks-new" title="New task">+</button>
         <button id="btn-tasks-refresh" title="Refresh task list">↻</button>
       </div>
@@ -334,6 +339,9 @@
 <div id="toast-container"></div>
 
 <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-<script src="app.js?v=concertina-mobile-20261021"></script>
+<script src="side-panels.js?v=sidepanels-20261208"></script><!-- [SIDE_PANELS_V1] -->
+<script src="app.js?v=stepsfold-20261208"></script>
+<script src="inbox-triage.js?v=taskcombo-20261209"></script><!-- [INBOX_TRIAGE_V1] -->
+<script src="projects.js?v=reqfields-20261208"></script><!-- [PROJECTS_V2] -->
 </body>
 </html>
