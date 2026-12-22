@@ -292,6 +292,24 @@ function roomIsSticky(rt) {
   for (const t of rt.tabs) if (isStickyUrl(targetUrl.get(t))) return true;
   return false;
 }
+// [SHIM_WA_SINGLETON_V1] WhatsApp Web allows only ONE live session per browser profile.
+// With the per-room tab model, every room that opened web.whatsapp.com got its OWN sticky
+// WhatsApp tab (never evicted) -- so ~N tabs fought over the one session, each showing
+// "WhatsApp is open in another window / Use here" and the Store never loaded. No room could
+// read chats or download voice notes. Fix: collapse ALL WhatsApp activity onto ONE shared
+// tab owned by a hidden pseudo-room. Any room that navigates to web.whatsapp.com -- and its
+// follow-up snapshot/click/read calls -- is transparently driven against that single tab.
+// The global lock already serialises every tools/call, so the shared reads never race.
+// A boot + interval enforcer closes any stray extra WhatsApp tabs (keeps exactly one).
+// Disable with SHIM_WA_SINGLETON=0.
+const WA_SINGLETON_ROOM = '__wa_singleton__';
+const WA_SINGLETON_ON = process.env.SHIM_WA_SINGLETON !== '0';
+function isWaUrl(u) { return !!u && String(u).toLowerCase().includes('web.whatsapp.com'); }
+// Rooms currently "in WhatsApp mode": their last WA navigate routed to the singleton, so
+// their subsequent same-tab calls (snapshot/click/evaluate/wait_for/...) route there too,
+// until they navigate away (or do an explicit tab op), which unbinds them. browser_tabs and
+// browser_close stay room-scoped so a room can never close or re-list the shared WA tab.
+const waBoundRooms = new Set();
 function attributeNewTab(ti) {
   if (ownedByAny(ti.targetId)) return;
   // (a) opener match
@@ -763,7 +781,10 @@ async function ensureRoomTab(room) {
   rt.tabs.push(tid); rt.current = tid;
   await selectCurrent(rt);
   // Restore the room's last page if its tab was lost to a reinit; else blank.
-  const restore = rt.lastUrl || 'about:blank';
+  // [SHIM_WA_SINGLETON_V1] Never restore a room's OWN tab onto WhatsApp: WA lives only on
+  // the shared singleton tab, so restoring here would spawn a stray that splits the one
+  // session (the enforcer reaps it, but avoid the churn + transient conflict at source).
+  const restore = (WA_SINGLETON_ON && isWaUrl(rt.lastUrl)) ? 'about:blank' : (rt.lastUrl || 'about:blank');
   await tool('browser_navigate', { url: restore });
   log('room', room, '-> tab', tid, '(index', pageTargets.indexOf(tid) + ')', rt.lastUrl ? 'restored ' + restore : '');
   return rt;
@@ -1292,20 +1313,34 @@ const server = http.createServer((req, res) => {
           _txnCleanups = [];
           try {
             activeRoom = room;   // this room now holds the floor (for tab attribution)
+            // [SHIM_WA_SINGLETON_V1] Resolve the EFFECTIVE room: WhatsApp calls drive the one
+            // shared WA tab, never the caller's own. Keep browser_tabs/browser_close room-scoped
+            // (and treat them as leaving WA mode) so a room can never close the shared WA tab.
+            let effRoom = room;
+            if (WA_SINGLETON_ON) {
+              if (nm === 'browser_tabs' || nm === 'browser_close') {
+                waBoundRooms.delete(room);
+              } else if (nm === 'browser_navigate' && a) {
+                if (isWaUrl(a.url)) { waBoundRooms.add(room); effRoom = WA_SINGLETON_ROOM; }
+                else waBoundRooms.delete(room);           // navigated away -> leave WA mode
+              } else if (waBoundRooms.has(room)) {
+                effRoom = WA_SINGLETON_ROOM;              // follow-up read/click on the shared WA tab
+              }
+            }
             // Recovery is REACTIVE only; ensureRoomTab (idempotent) is retried; browser_tabs
             // new/close are NOT idempotent so run exactly ONCE (never wrapped in withRetry).
-            const rt = await withRetry(() => ensureRoomTab(room));
+            const rt = await withRetry(() => ensureRoomTab(effRoom));
             rt.lastUsed = Date.now();   // mark recency for LRU eviction
-            if (nm === 'browser_tabs') return await handleTabs(room, rt, a);   // room-scoped, runs once
+            if (nm === 'browser_tabs') return await handleTabs(effRoom, rt, a);   // room-scoped, runs once
             if (nm === 'browser_navigate' && a && a.url) rt.lastUrl = a.url;   // remember target page
             // Plain forwarded calls are safe to re-run: retry select+forward on a mid-call death.
             const _res = await withRetry(async () => {
               await selectCurrent(rt);
               // [SHIM_TESTHOOK_V1] Barrier: close the PROVEN target between proof and action.
-              await _testHook('afterProof', room, { tid: rt.current });
+              await _testHook('afterProof', effRoom, { tid: rt.current });
               return tool(nm, a);
             });
-            await reconcileAfterCall(room, rt).catch(() => {});   // [SHIM_RECONCILE_V1] chip membership + paintable current
+            await reconcileAfterCall(effRoom, rt).catch(() => {});   // [SHIM_RECONCILE_V1] chip membership + paintable current
             return _res;
           } finally {
             const _cl = _txnCleanups || []; _txnCleanups = null;
@@ -1322,6 +1357,45 @@ const server = http.createServer((req, res) => {
   });
 });
 ensureCDP();
+// [SHIM_WA_SINGLETON_V1] Enforcer: keep EXACTLY ONE web.whatsapp.com tab alive, owned by
+// WA_SINGLETON_ROOM, and close every stray extra (strays split the single WA session and
+// leave all tabs stuck on the "open in another window" interstitial). Runs ~8s after boot
+// (once discovery/persist-rebind has settled) and on an interval. It ONLY ever closes tabs
+// whose URL is web.whatsapp.com, so it can never touch a non-WA tab. The kept tab reloads
+// and grabs the live session on the next WA navigate (routed here), so no forced reload.
+async function enforceWaSingleton() {
+  if (!WA_SINGLETON_ON) return;
+  let live;
+  try { live = (await (await fetch(`${CDP_URL}/json`)).json()).filter(t => t.type === 'page'); } catch { return; }
+  const waTabs = live.filter(t => isWaUrl(t.url));
+  if (!waTabs.length) return;
+  let waRt = rooms.get(WA_SINGLETON_ROOM);
+  // Keep the tab the singleton already owns; else the first-listed (earliest opened, most
+  // likely to still hold the live session).
+  let keepId = (waRt && waRt.current && waTabs.find(t => t.id === waRt.current)) ? waRt.current : waTabs[0].id;
+  if (!waRt) { waRt = { tabs: [], current: null, lastUrl: null, lastUsed: Date.now(), reaped: [] }; rooms.set(WA_SINGLETON_ROOM, waRt); }
+  // Pull the kept tab out of any OTHER room that claims it, hand it to the singleton.
+  for (const [rk, rt] of rooms) {
+    if (rk === WA_SINGLETON_ROOM || !rt.tabs) continue;
+    if (rt.tabs.includes(keepId)) { rt.tabs = rt.tabs.filter(t => t !== keepId); if (rt.current === keepId) rt.current = rt.tabs[rt.tabs.length - 1] || null; }
+  }
+  if (!waRt.tabs.includes(keepId)) waRt.tabs.push(keepId);
+  waRt.current = keepId; waRt.lastUrl = 'https://web.whatsapp.com/';
+  targetUrl.set(keepId, targetUrl.get(keepId) || 'https://web.whatsapp.com/');
+  // Close every OTHER WhatsApp tab and drop it from any room's set.
+  let reaped = 0;
+  for (const t of waTabs) {
+    if (t.id === keepId) continue;
+    try { await cdpCloseTarget(t.id); } catch {}
+    evictedTabs.add(t.id);
+    for (const [, rt] of rooms) { if (rt.tabs && rt.tabs.includes(t.id)) { rt.tabs = rt.tabs.filter(x => x !== t.id); if (rt.current === t.id) rt.current = rt.tabs[rt.tabs.length - 1] || null; } }
+    reaped++;
+    log('WA_SINGLETON reaped stray WhatsApp tab', String(t.id).slice(0, 12), '(keeping', String(keepId).slice(0, 12) + ')');
+  }
+  if (reaped) saveOwnership();
+}
+{ const _waT = setInterval(() => { enforceWaSingleton().catch(() => {}); }, parseInt(process.env.SHIM_WA_ENFORCE_MS || '30000')); if (_waT.unref) _waT.unref(); }
+setTimeout(() => { enforceWaSingleton().catch(() => {}); }, 8000);
 // NOTE: no proactive keepalive. Idle sessions survive fine (measured: 5s+), so a
 // periodic probe only adds its own 404 risk -> reinit -> tab-index drift. Recovery
 // is purely reactive via withRetry on real calls. Opt back in with SHIM_KEEPALIVE_MS.

@@ -202,6 +202,8 @@
     if (openRoot) return;
     let emails = new Map(), tasks = [];
     const local = new Map();   // unsaved edits per card
+    const dropped = new Set();   // [SMOOTH_CARDS_V1] ids removed right after you acted; background refreshes keep them gone until ↻
+    const redraftSeen = new Set(); let fastPoll = null;   // [INBOX_REDRAFT_V1]
     let hideDone = false; try { hideDone = localStorage.getItem('triage.hideDone') === '1'; } catch (e) {}
     let showProc = false;
     const collapsed = new Set(['archive']);
@@ -332,18 +334,41 @@
     }
     function put(card) { if (card && card.id) emails.set(card.id, card); }
 
-    async function confirmCard(id) {
+    async function confirmCard(id, opts = {}) {
       const c = current(id);
       // [INBOX_CONFIRM_MSG_V1] Peter 2026-12-04: the button never silently does nothing; say on the card what's missing
       const fwBad = c.cat === 'forward' ? (!c.forward.length ? 'No one to forward to.' : (c.forward.find(r => !/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(String(r.email).trim()) || !r.pdf) || null)) : null; // [INBOX_GIFTFWD_V1]
       const why = c.cat === 'existing' && !c.taskId ? 'Pick a task in "Log into task" first.' : c.cat === 'new' && !String(c.newtask).trim() ? 'Type a title for the new task first.' : fwBad ? (typeof fwBad === 'string' ? fwBad : (fwBad.pdf ? `Type an email address for ${fwBad.name} first.` : `${fwBad.name} has no PDF on this email.`)) : '';
       if (why) { cardMsg.set(id, why); render(); return; }
+      // [PRIORITY_CONFIRM_V1] a new task: pick its priority first; it is created with it (closing the pop-up saves nothing)
+      let newPri;
+      if (c.cat === 'new' && typeof window.bridgePriorityConfirm === 'function') {
+        newPri = await window.bridgePriorityConfirm({ current: 2, curLabel: 'default', title: 'New task: ' + String(c.newtask).trim(), dismissLabel: 'Cancel' });
+        if (newPri === null) { setStatus('Not confirmed. Pick a priority to confirm the new task.'); return; }
+      }
+      const _node = cardNode(id);   // [SMOOTH_CARDS_V1] optimistic: the card goes at once, the next shows, no refetch/blank
+      if (_node) _node.style.display = 'none'; paintStrip(); setStatus('Saving…');
       try {
-        const res = await api('/' + encodeURIComponent(id) + '/confirm', 'POST', { cat: c.cat, taskId: c.taskId, newtask: c.newtask, draft: c.draft, note: c.note, reopen: c.cat === 'existing' && isClosed(c.taskId), forward: c.cat === 'forward' ? c.forward.map(r => ({ name: r.name, email: String(r.email).trim(), pdf: r.pdf })) : undefined });
+        const res = await api('/' + encodeURIComponent(id) + '/confirm', 'POST', { cat: c.cat, taskId: c.taskId, newtask: c.newtask, priority: newPri, draft: c.draft, note: c.note, send: opts.send || undefined, reopen: c.cat === 'existing' && isClosed(c.taskId), forward: c.cat === 'forward' ? c.forward.map(r => ({ name: r.name, email: String(r.email).trim(), pdf: r.pdf })) : undefined });
         put(res.card); local.delete(id);
-        if (res.reopened) { await load(false); setStatus(`Reopened task${res.reopened === true ? '' : ' #' + res.reopened}. Saved.`); return; }
-        setStatus('Saved. ' + summaryLine()); render();
-      } catch (e) { cardMsg.set(id, "Couldn't save: " + e.message + '. Try again.'); setStatus("Couldn't save: " + e.message + '. Try again.'); render(); }
+        if (res.reopened) { dropped.add(id); if (_node) _node.remove(); await load(false); setStatus(`Reopened task${res.reopened === true ? '' : ' #' + res.reopened}. Saved.`); confirmTaskPriority(c.taskId); return; }
+        dropCard(id); setStatus('Saved. ' + summaryLine());
+        if (c.cat === 'existing') confirmTaskPriority(c.taskId);   // [PRIORITY_CONFIRM_V1]
+      } catch (e) { if (_node) _node.style.display = ''; paintStrip(); cardMsg.set(id, "Couldn't save: " + e.message + '. Try again.'); setStatus("Couldn't save: " + e.message + '. Try again.'); render(); }
+    }
+    // [PRIORITY_CONFIRM_V1] existing task: after Confirm, confirm its priority; one press sets it on the task
+    async function confirmTaskPriority(taskId) {
+      if (typeof window.bridgePriorityConfirm !== 'function') return;
+      const tk = tasks.find(x => x.id === taskId) || closedTasks.find(x => x.id === taskId);
+      if (!tk || !tk.file) return;
+      const p = await window.bridgePriorityConfirm({ current: tk.priority, title: '#' + tk.no + ' · ' + (tk.title || '') });
+      if (p === null || String(p) === String(tk.priority)) return;
+      try {
+        const r = await fetch(API.replace(/\/inbox$/, '') + '/' + encodeURIComponent(tk.file) + '/update', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: { priority: String(p) } }) });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || !j.ok) throw new Error(j.error || r.status);
+        tk.priority = p; setStatus('#' + tk.no + ' set to P' + p + '. ' + summaryLine());
+      } catch (e) { setStatus("Couldn't set the priority: " + e.message + '. Set it from the task list.'); }
     }
     // [INBOX_ACTION_V1] confirmed cards are actioned + filed by the worker within ~15 s; a failed one waits for Retry (or the next scheduled sweep)
     const actStarted = d => !!(d.act && (d.act.task || (d.act.logged && d.act.logged.length) || d.act.assigned || d.act.drafted || d.act.filed || d.act.note || (d.act.forwarded && Object.keys(d.act.forwarded).length)));
@@ -371,16 +396,18 @@
       catch (e) { setStatus("Couldn't retry: " + e.message); }
     }
     async function undo(id) {
-      try { const res = await api('/' + encodeURIComponent(id) + '/undo', 'POST', {}); put(res.card); setStatus('Back to pending.'); render(); }
+      try { const res = await api('/' + encodeURIComponent(id) + '/undo', 'POST', {}); dropped.delete(id); put(res.card); replaceCard(id); setStatus('Back to pending. ' + summaryLine()); }
       catch (e) { setStatus("Couldn't undo: " + e.message); }
     }
     async function confirmAllArchive(btn) {
       const ids = [...emails.keys()].filter(id => isPending(emails.get(id)) && current(id).cat === 'archive' && !local.has(id));
       if (!ids.length) return;
       if (btn) btn.disabled = true;
+      const _nodes = ids.map(id => cardNode(id)).filter(Boolean);   // [SMOOTH_CARDS_V1] optimistic: hide them all at once
+      _nodes.forEach(n => n.style.display = 'none'); paintStrip();
       setStatus(`Confirming ${ids.length} archive threads…`);
-      try { const res = await api('/confirm-archive', 'POST', { ids }); setStatus(`Confirmed ${res.confirmed} archive threads.`); await load(false); }
-      catch (e) { setStatus("Couldn't save: " + e.message); if (btn) btn.disabled = false; }
+      try { const res = await api('/confirm-archive', 'POST', { ids }); ids.forEach(id => dropped.add(id)); _nodes.forEach(n => n.remove()); paintStrip(); setBadge([...emails.values()]); setStatus(`Confirmed ${res.confirmed} archive threads. ` + summaryLine()); if (!sections.querySelector('.card')) render(); }
+      catch (e) { _nodes.forEach(n => n.style.display = ''); paintStrip(); setStatus("Couldn't save: " + e.message); if (btn) btn.disabled = false; }
     }
 
     // [INBOX_TASKSEARCH_V1] (Peter 2026-12-07) search box over the "Log into task" picker: words match the title or #number
@@ -494,7 +521,7 @@
       const d = emails.get(id), c = current(id), done = d.status === 'confirmed';
       const lt0 = linkedTask(id), deferredTo = lt0 && lt0.scheduled && lt0.scheduled > baToday() ? lt0.scheduled : '';
       const compact = c.cat === 'archive' && d.suggested === 'archive';
-      const node = el('article', { class: 'card' + (done ? ' done' : '') + (compact ? ' compact' : ''), 'data-sug': d.suggested || '' });
+      const node = el('article', { class: 'card' + (done ? ' done' : '') + (compact ? ' compact' : ''), 'data-sug': d.suggested || '', 'data-card-id': id });
       const link = safeUrl(d.permalink);
       const from = String(d.from || ''), snd = sender(d);
       node.append(el('div', { class: 'top' },
@@ -533,7 +560,27 @@
         }
         if (c.cat === 'reply') {
           if (done) node.append(el('div', { class: 'box reply' }, el('span', { class: 'lbl' }, d.account === 'whatsapp' ? 'WhatsApp draft (not sent)' : 'Draft reply'), el('div', { style: 'white-space:pre-wrap' }, c.draft)));
-          else { const ta = el('textarea'); ta.value = c.draft; ta.addEventListener('input', e => setLocal(id, { draft: e.target.value })); node.append(el('label', { class: 'field' }, el('span', {}, d.account === 'whatsapp' ? 'WhatsApp draft (not sent): it goes to your own WhatsApp chat for you to forward' : 'Draft reply (goes to your Drafts, you send it)'), ta)); }
+          else { const ta = el('textarea'); ta.value = c.draft; ta.addEventListener('input', e => setLocal(id, { draft: e.target.value })); node.append(el('label', { class: 'field' }, el('span', {}, d.account === 'whatsapp' ? 'WhatsApp draft (not sent): it goes to your own WhatsApp chat for you to forward' : 'Draft reply (goes to your Drafts, you send it)'), ta));
+            // [INBOX_REDRAFT_V1] Peter 2026-12-10: give instructions and have Claude rewrite this draft (worker: ~/bin/inbox-redraft, every minute)
+            const rd = d.redraft || {};
+            if (rd.status === 'queued' || rd.status === 'working') node.append(el('div', { class: 'hint' }, '✎ Redrafting with your instructions… (about a minute)'));
+            else {
+              if (rd.status === 'error') node.append(el('div', { class: 'hint', style: 'color:#c0392b' }, 'Redraft failed: ' + (rd.error || 'unknown error') + '. Try again.'));
+              const ri = el('input', { type: 'text', placeholder: 'How should it change? e.g. shorter, say yes to Tuesday', 'aria-label': 'Redraft instructions' });
+              const rb = el('button', { class: 'btn ghost', title: 'Claude rewrites the draft above from your instructions. Nothing is sent.' }, '✎ Redraft');
+              rb.addEventListener('click', async () => {
+                const ins = ri.value.trim(); if (!ins) { ri.focus(); return; }
+                rb.disabled = true;
+                try {
+                  const q = { status: 'queued', instructions: ins, from: current(id).draft, at: new Date().toISOString() };
+                  await api('', 'POST', { id, redraft: q });
+                  d.redraft = q; startFast(); render();
+                } catch (e) { rb.disabled = false; alert('Could not start the redraft: ' + e.message); }
+              });
+              ri.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); rb.click(); } });
+              node.append(el('div', { class: 'field', style: 'display:flex;gap:6px;align-items:center' }, ri, rb));
+            }
+          }
         }
         if (c.cat === 'forward') { // [INBOX_GIFTFWD_V1] one forward per person, their own PDF only
           const fb = el('div', { class: 'box forward' }, el('span', { class: 'lbl' }, d.actioned ? 'Forwarded (sent) to' : done ? 'Sending to (each gets their own PDF)' : 'Confirming SENDS each person their own PDF'));
@@ -561,6 +608,14 @@
         const reopen = c.cat === 'existing' && isClosed(c.taskId); // [INBOX_REOPEN_V1]
         cbtn = el('button', { class: 'btn' + (reopen ? ' reopen' : ''), onclick: () => confirmCard(id) }, reopen ? 'Reopen task + confirm' : c.cat === 'forward' ? `Send ${c.forward.length} forward${c.forward.length === 1 ? '' : 's'} + file` : 'Confirm');
         ctr.append(seg, cbtn); syncBtn();
+        // [APPROVE_SEND_V1] task 961: Approve & Send on reply cards (Gmail inboxes only; WhatsApp/Adlux send not wired here yet).
+        if (c.cat === 'reply') {
+          const gmailAcct = ['castle', 'personal', 'ar'].includes(d.account);
+          const sbtn = el('button', { class: 'btn', onclick: () => { if (!gmailAcct) return; if (!String(c.draft || '').trim()) { cardMsg.set(id, 'Nothing to send: the reply is empty.'); render(); return; } if (!confirm('Send this reply now to ' + (sender(d).addr || 'the sender') + '? It goes out as written, then the email is filed.')) return; confirmCard(id, { send: true }); } }, 'Approve & Send');
+          if (!gmailAcct) { sbtn.disabled = true; sbtn.title = d.account === 'adlux' ? 'Waiting on Microsoft permission' : 'Approve & Send is not available for this inbox yet'; }
+          else sbtn.title = 'Send the reply now (goes straight out, then files the email)';
+          ctr.append(sbtn);
+        }
         if (cardMsg.has(id)) ctr.append(el('span', { class: 'reopen-note', role: 'alert' }, cardMsg.get(id)));
         // [INBOX_RULES_V1] Always archive… on archive cards with a sender address (email only)
         if (c.cat === 'archive' && d.account !== 'whatsapp' && sender(d).addr && !ruleForm.has(id))
@@ -585,11 +640,10 @@
     // suggested task's priority, then newest. Your edits (category, task) never change the order, so a card stays put.
     const CAT_ORDER = Object.fromEntries(CATS.map((c, i) => [c.k, i]));
     function sugRank(id) { const d = emails.get(id); const t = d.task && tasks.find(x => x.id === d.task.id); return t ? (t.priority === null || t.priority === undefined || t.priority === '' ? 4 : Number(t.priority)) : 5; }
-    function render() {
-      sections.replaceChildren();
-      const all = [...emails.keys()].filter(id => showProc || !emails.get(id).actioned);
-      const ids = all.filter(id => !hideDone || emails.get(id).status !== 'confirmed')
-        .sort((a, b) => ((CAT_ORDER[emails.get(a).suggested] ?? 9) - (CAT_ORDER[emails.get(b).suggested] ?? 9)) || (sugRank(a) - sugRank(b)) || (new Date(emails.get(b).date) - new Date(emails.get(a).date)) || 0);
+    const cardNode = (id) => { for (const n of sections.querySelectorAll('[data-card-id]')) if (n.dataset.cardId === id) return n; return null; };   // [SMOOTH_CARDS_V1]
+    const scrollerOf = (node) => { for (let n = node; n && n !== document.body; n = n.parentElement) { const o = getComputedStyle(n).overflowY; if ((o === 'auto' || o === 'scroll') && n.scrollHeight > n.clientHeight + 4) return n; } return document.scrollingElement; };
+    function paintStrip() {   // [SMOOTH_CARDS_V1] redraw only the category strip counts, not the card list
+      const all = [...emails.keys()].filter(id => (showProc || !emails.get(id).actioned) && !dropped.has(id));
       strip.replaceChildren();
       for (const c of CATS) {
         const sug = all.filter(id => emails.get(id).suggested === c.k);
@@ -597,29 +651,61 @@
         const conf = sug.filter(id => emails.get(id).status === 'confirmed').length;
         strip.append(el('button', { class: 'tile ' + c.k, title: c.hint, onclick: () => { const n = root.querySelector('[data-sug="' + c.k + '"]'); if (n) n.scrollIntoView({ behavior: 'smooth', block: 'start' }); } }, el('b', {}, sug.length), el('span', {}, c.short), el('i', {}, `${conf} confirmed`)));
       }
-      if (!ids.length) { sections.append(el('div', { class: 'empty' }, emails.size ? (hideDone ? 'All confirmed.' : 'Everything here has been processed.') : 'No threads yet. They appear after the next triage sweep.')); return; }
+    }
+    function dropCard(id) {   // [SMOOTH_CARDS_V1] remove just this card's node and refresh chrome; no full rebuild
+      dropped.add(id); const n = cardNode(id); if (n) n.remove();
+      paintStrip(); setBadge([...emails.values()]);
+      if (!sections.querySelector('.card')) render();   // list emptied -> show the empty state
+    }
+    function replaceCard(id) {   // [SMOOTH_CARDS_V1] swap one card node in place (Undo); full render if it isn't shown
+      const old = cardNode(id); if (!old) { render(); return; }
+      old.replaceWith(card(id)); paintStrip(); setBadge([...emails.values()]);
+    }
+    let lastSig = '';
+    function listSig() {   // [SMOOTH_CARDS_V1] signature of the visible list; a background poll only redraws when this changes
+      const all = [...emails.keys()].filter(id => (showProc || !emails.get(id).actioned) && !dropped.has(id) && (!hideDone || emails.get(id).status !== 'confirmed'));
+      return all.map(id => { const d = emails.get(id); return id + ':' + (d.status || '') + ':' + (d.actioned || '') + ':' + (d.suggested || '') + ':' + ((d.redraft && d.redraft.status) || '') + ':' + ((d.act && d.act.error) ? 'e' : ''); }).sort().join('|') + '#' + hideDone + showProc;
+    }
+    function render() {
+      const sc = scrollerOf(sections), y = sc ? sc.scrollTop : 0;   // [SMOOTH_CARDS_V1] keep the scroll position across a rebuild
+      sections.replaceChildren();
+      const all = [...emails.keys()].filter(id => (showProc || !emails.get(id).actioned) && !dropped.has(id));
+      const ids = all.filter(id => !hideDone || emails.get(id).status !== 'confirmed')
+        .sort((a, b) => ((CAT_ORDER[emails.get(a).suggested] ?? 9) - (CAT_ORDER[emails.get(b).suggested] ?? 9)) || (sugRank(a) - sugRank(b)) || (new Date(emails.get(b).date) - new Date(emails.get(a).date)) || 0);
+      paintStrip();
+      if (!ids.length) { sections.append(el('div', { class: 'empty' }, emails.size ? (hideDone ? 'All confirmed.' : 'Everything here has been processed.') : 'No threads yet. They appear after the next triage sweep.')); lastSig = listSig(); return; }
       const pendArch = ids.filter(id => isPending(emails.get(id)) && current(id).cat === 'archive' && !local.has(id)).length;
       if (pendArch) { const b = el('button', { class: 'btn ghost' }, `Confirm all ${pendArch} archive`); b.addEventListener('click', () => confirmAllArchive(b)); sections.append(el('div', { class: 'controls', style: 'margin:6px 0 12px' }, b)); }
       const box = el('div', { class: 'list' });
       ids.forEach(id => box.append(card(id)));
       sections.append(box);
+      lastSig = listSig();
+      if (sc && y) try { sc.scrollTop = y; } catch (e) {}
     }
 
     async function load(userAsked) {
       try {
+        if (userAsked) dropped.clear();   // [SMOOTH_CARDS_V1] an explicit ↻ brings everything back (incl. "Show processed")
         const d = await api('');
         emails = new Map((d.cards || []).map(x => [x.id, x]));
         tasks = d.tasks || [];
+        // [INBOX_REDRAFT_V1] a finished redraft replaces any unsaved edit of that draft (once per redraft)
+        for (const x of emails.values()) { const rd = x.redraft; if (rd && rd.status === 'done' && rd.doneAt && !redraftSeen.has(x.id + rd.doneAt)) { redraftSeen.add(x.id + rd.doneAt); if (local.has(x.id)) { const l = local.get(x.id); delete l.draft; } } }
+        if ([...emails.values()].some(x => x.redraft && (x.redraft.status === 'queued' || x.redraft.status === 'working'))) startFast();
         if (userAsked || !rules.length) await loadRules(); // [INBOX_RULES_V1] awaited so cards know their special rule [INBOX_SPECIAL_V1]
         setBadge(d.cards || []);
         setStatus(summaryLine());
         // keep typing intact: a background refresh never rebuilds the cards while you're editing one
         const ae = document.activeElement;
         if (!userAsked && root.contains(ae) && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return;
+        // [SMOOTH_CARDS_V1] a background poll only rebuilds when the visible list actually changed; otherwise it merges quietly (no refresh)
+        if (!userAsked && listSig() === lastSig) { paintStrip(); return; }
         render();
       } catch (e) { setStatus("Can't load the inbox right now (" + e.message + '). Try ↻ in a moment.'); }
     }
     const poll = setInterval(() => { if (!document.hidden) load(false); }, 30000);
+    // [INBOX_REDRAFT_V1] poll every 5 s while a redraft is running
+    function startFast() { if (fastPoll) return; fastPoll = setInterval(() => { if (!openRoot) { clearInterval(fastPoll); fastPoll = null; return; } if (![...emails.values()].some(x => x.redraft && (x.redraft.status === 'queued' || x.redraft.status === 'working'))) { clearInterval(fastPoll); fastPoll = null; return; } load(false); }, 5000); }
     load(true);
   }
 
